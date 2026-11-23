@@ -40,7 +40,7 @@
   // Key of beta_presets: 'data' or 'uniform'.
   "beta_presets": {"data": {"default": [0.3, 0.30], "GRN": [0.3, 0.35]}, "uniform": {"default": [1.0, 0.15]}},
   // Full presets dict: {preset_name: {party: [mean, sd] or 'default': [mean, sd]}}.
-  "beta_priors": {"ALP": [0.8, 0.4], "LNP": [0.8, 0.4], "GRN": [0.4, 0.3]},
+  "beta_priors": {"ALP": [1.0, 0.25], "LNP": [1.0, 0.25], "GRN": [1.0, 0.25]},
   // Optional per-party {party: [mean, sd]} overrides on top of the preset.
   "sigma_beta_sd": 0.40,
   // HalfNormal scale for spread of booth sensitivities around mu_beta.

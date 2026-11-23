@@ -193,7 +193,7 @@ class RunOptions:
 def beta_prior_table(cfg: ModelConfig) -> Dict[str, Tuple[float, float]]:
     presets = cfg.beta_presets if cfg.beta_presets is not None else BETA_PRESETS
     preset = presets[cfg.beta_preset]
-    out = {p: preset.get(p, preset["default"]) for p in list(cfg.parties)[:-1]}
+    out = {p: preset.get(p, preset["default"]) for p in list(cfg.parties)}
     for p, ms in (cfg.beta_priors or {}).items():
         out[p] = (float(ms[0]), float(ms[1]))
     return out
@@ -538,13 +538,15 @@ def fit_share_model(df: pd.DataFrame, cfg: ModelConfig, state_df: pd.DataFrame) 
     est_rho = (cfg.d_persist is None) and not random_walk
     coords = {"booth": des.booth_names, "year": des.years, "obs": np.arange(N), "party": parties}
 
+    # Slope prior: mu_beta_k ~ N(1, 0.25) per party; no sum-to-zero constraint and
+    # no reference-party beta = 0, so a statewide swing flows through beta * x* into
+    # every booth unless the data strongly override it.
+    default_mu, default_sd = 1.0, 0.25
+    prior_mu = np.array([float(priors.get(p, (default_mu, default_sd))[0]) for p in parties], dtype=float)
+    prior_sd = np.array([float(priors.get(p, (default_mu, default_sd))[1]) for p in parties], dtype=float)
+
     with pm.Model(coords=coords):
-        prior_mu = np.array([priors[p][0] for p in parties[:-1]], dtype=float)
-        prior_sd = np.array([priors[p][1] for p in parties[:-1]], dtype=float)
-        raw_mu = np.append(prior_mu, -prior_mu.sum())
-        raw_sd = np.append(prior_sd, prior_sd.mean())
-        mu_beta_raw = pm.Normal("mu_beta_raw", mu=raw_mu, sigma=raw_sd, shape=K)
-        mu_beta = pm.Deterministic("mu_beta_vec", mu_beta_raw - mu_beta_raw.mean(), dims="party")
+        mu_beta = pm.Normal("mu_beta", mu=prior_mu, sigma=prior_sd, shape=K, dims="party")
 
         sigma_beta = pm.HalfNormal("sigma_beta", sigma=cfg.sigma_beta_sd, shape=K)
         beta_z = pm.Normal("beta_z", 0.0, 1.0, dims=("booth", "party"))
@@ -589,17 +591,17 @@ def fit_share_model(df: pd.DataFrame, cfg: ModelConfig, state_df: pd.DataFrame) 
                    + beta_matrix[des.booth_idx] * des.x[des.year_idx] + d_t[des.year_idx] + eps)
 
         max_logit_bound = 3.5
-        eta = pm.Deterministic("eta", max_logit_bound * pt.tanh(raw_eta / max_logit_bound))
+        eta = pm.Deterministic("eta", max_logit_bound * pt.arcsinh(raw_eta / max_logit_bound))
 
         pm.Multinomial("y_obs", n=n_obs, p=pm.math.softmax(eta, axis=-1), observed=des.Y)
         idata = pm.sample(draws=cfg.draws, tune=cfg.tune, chains=cfg.chains, target_accept=cfg.target_accept,
                           random_seed=cfg.seed, return_inferencedata=True)
 
-    summ = az.summary(idata, var_names=["mu_beta_raw", "sigma_beta", "m", "sigma_alpha", "sigma_d", "sigma_eps"] + (["rho_d"] if est_rho else []))
+    summ = az.summary(idata, var_names=["mu_beta", "sigma_beta", "m", "sigma_alpha", "sigma_d", "sigma_eps"] + (["rho_d"] if est_rho else []))
     divergences = diagnose_sampler(idata, summ, "share model", cfg)
 
     D = stack_posterior(idata, "sigma_d").shape[0]
-    draws = {"beta": stack_posterior(idata, "mu_beta_vec"), "beta_matrix": stack_posterior(idata, "beta_matrix"), "m": stack_posterior(idata, "m"),
+    draws = {"beta": stack_posterior(idata, "mu_beta"), "beta_matrix": stack_posterior(idata, "beta_matrix"), "m": stack_posterior(idata, "m"),
              "sigma_d": stack_posterior(idata, "sigma_d"), "sigma_eps": stack_posterior(idata, "sigma_eps"),
              "sigma_alpha": stack_posterior(idata, "sigma_alpha"), "sigma_beta": stack_posterior(idata, "sigma_beta"),
              "alpha": stack_posterior(idata, "alpha_b"), "d": stack_posterior(idata, "d_t"), "eps": stack_posterior(idata, "eps"),
@@ -662,7 +664,7 @@ def simulate_shares(fit: ShareFit, S_next_pct: np.ndarray, cfg: ModelConfig, rng
         raw_eta = raw_eta + dr["sigma_eps"][:, None, :] * z_eps * (0.0 if "booth" in freeze else 1.0)
 
     max_logit_bound = 3.5
-    eta = max_logit_bound * np.tanh(raw_eta / max_logit_bound)
+    eta = max_logit_bound * np.arcsinh(raw_eta / max_logit_bound)
 
     eta = eta - eta.max(axis=2, keepdims=True)
     e = np.exp(eta)
@@ -1402,7 +1404,7 @@ def build_trace(st: Stages) -> Dict[str, Any]:
         "s0_x": np.asarray(fit.x, dtype=float), "s0_x_center": np.asarray(fit.x_center, dtype=float),
         "s1_beta": dr["beta"], "s1_rho": np.asarray(dr["rho"], dtype=float), "s1_sigma_d": dr["sigma_d"],
         "s1_sigma_alpha": dr["sigma_alpha"], "s1_sigma_eps": dr["sigma_eps"], "s1_m": dr["m"],
-        "s1_prior_beta": np.array([list(pri.get(p, (0.0, 0.0))) for p in parties], dtype=float),
+        "s1_prior_beta": np.array([list(pri.get(p, (1.0, 0.25))) for p in parties], dtype=float),
         "s1_diag": fit.diag,
         "s2_se_parts": st.stw.se_parts, "s2_conc": st.stw.conc, "s2_central": np.asarray(st.stw.central, dtype=float),
         "s2_central_onp": float(st.polls.onp_central) if st.polls.onp_central is not None else float("nan"),
