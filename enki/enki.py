@@ -175,10 +175,6 @@ class RunOptions:
     run_backtest: bool
     run_attribution: bool
     run_opv: bool
-    make_pdf: bool
-    pdf_tier_cuts: Sequence[float]
-    output_root: Optional[str]
-    make_plots: bool
     print_report: bool
     record_trace: bool
     verbose: bool
@@ -188,6 +184,7 @@ class RunOptions:
     plot_label_all_booths: bool
     plot_ridgeline_max_draws: int
     plot_ridgeline_keywords: Sequence[str]
+    output_root: Optional[str] = None
 
 
 def beta_prior_table(cfg: ModelConfig) -> Dict[str, Tuple[float, float]]:
@@ -287,15 +284,11 @@ def validate(cfg: ModelConfig, run: RunOptions) -> List[str]:
         err.append("opv_flow_conc must be > 0 (or None for fixed flows).")
     if not 0.0 <= float(cfg.opv_min_pair_prob) <= 1.0:
         err.append("opv_min_pair_prob must be between 0 and 1.")
-    if not (len(run.pdf_tier_cuts) == 2 and 0.0 < float(run.pdf_tier_cuts[0]) < float(run.pdf_tier_cuts[1]) < 1.0):
-        err.append("pdf_tier_cuts must be two increasing probabilities between 0 and 1, e.g. (0.40, 0.80).")
     if not float(cfg.opv_affinity_sd) > 0.0:
         err.append("opv_affinity_sd must be > 0.")
     for e, d in (cfg.opv_proxies or {}).items():
         if not isinstance(d, dict) or not d or any(float(w) <= 0.0 for w in d.values()):
             err.append(f"opv_proxies[{e!r}] must be a non-empty {{party: positive weight}} dict.")
-    if run.output_root is None and run.make_plots:
-        warn.append("make_plots is on but output_root is None, so no plots are drawn.")
     if err:
         raise ValueError("ENKI(x): invalid input:\n  - " + "\n  - ".join(err))
     return warn
@@ -1454,6 +1447,8 @@ class Forecast:
     party_names: list
     diagnostics: Optional[pd.DataFrame] = None
     attribution: Optional[pd.DataFrame] = None
+    booth_attribution: Optional[pd.DataFrame] = None
+    opv_attribution: Optional[pd.DataFrame] = None
     trace: Optional[dict] = None
     opv: Optional[OpvResult] = None
     opv_error: Optional[str] = None
@@ -1480,6 +1475,89 @@ def uncertainty_attribution(st: Stages, k0: int) -> pd.DataFrame:
         base_w = w if base_w is None else base_w
         rows.append({"scenario": name, "p05": p05, "p50": p50, "p95": p95, "width_90": w, "sd": float(x.std()),
                      "width_cut_pts": base_w - w, "width_cut_pct": 100.0 * (base_w - w) / base_w if base_w else np.nan})
+    return pd.DataFrame(rows)
+
+
+def uncertainty_attribution_booth(st: Stages, k0: int) -> pd.DataFrame:
+    """Per-booth 90% band width with each uncertainty layer switched off.
+
+    Returns one row per (booth, scenario) with p05/p50/p95 on the booth's primary
+    share (post-ONP), for the target party k0.
+    """
+    cfg, fit, stw, vol, keep, keep_names = st.cfg, st.fit, st.stw, st.vol, st.keep, st.kept_names
+    D = fit.n_draws
+    S_fixed = np.tile(np.asarray(stw.central, dtype=float), (D, 1))
+
+    def run(freeze):
+        rng = np.random.default_rng(cfg.seed + ATTRIBUTION_SEED_OFFSET)
+        p = simulate_shares(fit, S_fixed if "poll" in freeze else stw.S, cfg, rng, freeze).p
+        p_kept = p[:, keep, :]
+        return 100.0 * p_kept[:, :, k0] * st.onp.target_scale[:, None]  # D x B_kept
+
+    runs = [("all layers on", ())] + [(f"switch off: {l}", (l,)) for l in LAYERS] + [
+        ("all layers off (point forecast)", LAYERS)]
+    results = {}
+    for name, freeze in runs:
+        results[name] = run(freeze)
+
+    rows = []
+    for bi, booth in enumerate(keep_names):
+        for name, freeze in runs:
+            x = results[name][:, bi]
+            p05, p50, p95 = np.percentile(x, [5, 50, 95])
+            rows.append({"booth": booth, "scenario": name, "p05": float(p05), "p50": float(p50),
+                         "p95": float(p95), "width_90": float(p95 - p05)})
+    return pd.DataFrame(rows)
+
+
+def uncertainty_attribution_opv(st: Stages, k0: int) -> pd.DataFrame:
+    """Per-layer 90% band width on seat-wide 2CP share for the target party.
+
+    Re-runs compute_opv with each uncertainty layer switched off, then measures
+    the width of the 90% band on the target party's 2CP share.
+    """
+    cfg, fit, stw, vol, keep, keep_names = st.cfg, st.fit, st.stw, st.vol, st.keep, st.kept_names
+    D = fit.n_draws
+    S_fixed = np.tile(np.asarray(stw.central, dtype=float), (D, 1))
+    V_fixed = np.tile(np.median(vol.V, axis=0), (D, 1))
+
+    def run(freeze):
+        rng = np.random.default_rng(cfg.seed + OPV_SEED_OFFSET)
+        p = simulate_shares(fit, S_fixed if "poll" in freeze else stw.S, cfg, rng, freeze).p
+        onp_res = apply_onp(p, stw.onp, list(cfg.parties), k0, cfg, rng)
+        p_kept = onp_res.p[:, keep, :]
+        Vm = (V_fixed if "volumes" in freeze else vol.V)[:, keep]
+        opv = compute_opv(Vm, p_kept * 100.0, onp_res.out_parties, keep_names, cfg,
+                          resolve_flows(cfg), rng)
+        return opv.seat_draws
+
+    runs = [("all layers on", ())] + [(f"switch off: {l}", (l,)) for l in LAYERS] + [
+        ("all layers off (point forecast)", LAYERS)]
+    results = {}
+    for name, freeze in runs:
+        results[name] = run(freeze)
+
+    rows = []
+    target_party = cfg.party.upper()
+    for name, freeze in runs:
+        sd = results[name]
+        col = f"{target_party}_2CP_pct"
+        if col not in sd.columns:
+            matching = [c for c in sd.columns if c.startswith(target_party) and c.endswith("_2CP_pct")]
+            col = matching[0] if matching else None
+        if col is not None and col in sd.columns:
+            vals = sd[col].dropna().values
+            if len(vals) > 0:
+                p05, p50, p95 = np.percentile(vals, [5, 50, 95])
+                w = float(p95 - p05)
+            else:
+                p05, p50, p95, w = np.nan, np.nan, np.nan, np.nan
+        else:
+            p05, p50, p95, w = np.nan, np.nan, np.nan, np.nan
+        rows.append({"scenario": name, "p05": float(p05) if not np.isnan(p05) else np.nan,
+                     "p50": float(p50) if not np.isnan(p50) else np.nan,
+                     "p95": float(p95) if not np.isnan(p95) else np.nan,
+                     "width_90": w})
     return pd.DataFrame(rows)
 
 
@@ -1602,6 +1680,8 @@ def run_forecast(df: pd.DataFrame, state_df: pd.DataFrame, poll: Union[PollInput
         booth_draws_df=pd.DataFrame(100.0 * sim.p[:, keep, k0] * onp.target_scale[:, None], columns=kept_names),
         booth_names=kept_names, volume_matrix=Vk, prepared_df=df, booth_party_draws=Pk * 100.0, party_names=onp.out_parties,
         diagnostics=fit.diag, attribution=uncertainty_attribution(st, k0) if run_attribution else None,
+        booth_attribution=uncertainty_attribution_booth(st, k0) if run_attribution else None,
+        opv_attribution=uncertainty_attribution_opv(st, k0) if run_attribution and opv is not None else None,
         trace=build_trace(st) if record_trace else None,
         opv=opv, opv_error=opv_error)
 
@@ -1609,7 +1689,7 @@ def run_forecast(df: pd.DataFrame, state_df: pd.DataFrame, poll: Union[PollInput
 # ----------------------------------------------------------------------------- input resolution + blackbox
 _DATA_KEYS = ("booth_results", "polls", "state_results", "projected_formal_votes",
               "target_year", "seat_2cp_results")
-_TUPLE_FIELDS = ("parties", "opv_finalist_exclude", "opv_entrants", "pdf_tier_cuts",
+_TUPLE_FIELDS = ("parties", "opv_finalist_exclude", "opv_entrants",
                  "early_keywords", "exclude_booths", "scenario_pct", "plot_ridgeline_keywords")
 
 
@@ -1625,6 +1705,7 @@ class ENKIOutput:
     output_dir: Optional[str] = None
     files: Dict[str, str] = field(default_factory=dict)
     trace: Optional[dict] = None
+    backtest_results: list = field(default_factory=list)
 
 
 @dataclass
@@ -1809,9 +1890,8 @@ def ENKI(x) -> ENKIOutput:
                    run=json.loads(json.dumps(asdict(run), default=lambda o: str(o))),
                    data_sources=r.sources, warnings=r.warnings)
 
-    # Run backtest BEFORE the main forecast, writing plots into the same output folder
-    if run.run_backtest and x.get("output_root"):
-        backtest_enki(x, output_root=x.get("output_root"))
+    if run.run_backtest:
+        y.backtest_results = backtest_enki(x)
 
     df = prepare_booths(data["booth_results"], cfg)
     state_df = data["state_results"]
@@ -1836,10 +1916,6 @@ def main(x: Optional[dict] = None, config_path: str = "config.jsonc") -> ENKIOut
     if x is None:
         x = load_x(config_path)
     y = ENKI(x)
-    output_root = x.get("output_root")
-    if output_root:
-        from .helpers import write_all
-        write_all(y, output_root)
     return y
 
 
@@ -1855,18 +1931,26 @@ def cli(argv: Sequence[str]) -> ENKIOutput:
                 over[k] = v
         else:
             path = a
+    known = {f.name for f in fields(ModelConfig)} | {f.name for f in fields(RunOptions)} | set(_DATA_KEYS)
+    def _strip(d):
+        return {k: v for k, v in d.items() if k in known}
     if path is None:
         base = load_x("config.jsonc")
         base.update(over)
-        return ENKI(base)
-    x = load_x(path)
-    x.update(over)
-    return ENKI(x)
+        y = ENKI(_strip(base))
+    else:
+        x = load_x(path)
+        x.update(over)
+        y = ENKI(_strip(x))
+    output_root = (base if path is None else x).get("output_root")
+    if output_root:
+        from .helpers import write_all
+        write_all(y, output_root)
+    return y
 
 
 # ----------------------------------------------------------------------------- backtest (walk-forward via ENKI on truncated data)
-def backtest_enki(x: dict, horizon_days: Optional[float] = None,
-                  output_root: Optional[str] = None) -> list[dict]:
+def backtest_enki(x: dict, horizon_days: Optional[float] = None) -> list[dict]:
     """Walk-forward backtest: run ENKI on truncated data for each past election.
 
     For each target election year T (from 3rd election onward in booth data):
@@ -1875,14 +1959,10 @@ def backtest_enki(x: dict, horizon_days: Optional[float] = None,
       3. Uses state_results for years < T as history
       4. Calls ENKI(x_truncated) -- identical code path to live forecast
       5. Computes forecast vs actual for every party (primary vote) and every pair (OPV flows)
-      6. Writes validation plots to a multi-page PDF inside <output_root>/<seat>/<date>/ENKI/backtest/
+      6. Writes validation results to a multi-page PDF inside <output_root>/<seat>/<date>/ENKI/backtest/
 
     Returns list of per-target result dicts.
     """
-    from . import plots
-    from .helpers import output_folder
-    from matplotlib.backends.backend_pdf import PdfPages
-
     r = resolve(x)
     cfg, run, data = r.cfg, r.run, r.data
 
@@ -1904,15 +1984,6 @@ def backtest_enki(x: dict, horizon_days: Optional[float] = None,
     flows = resolve_flows(cfg)
 
     results = []
-
-    # Output goes inside the same folder as the main forecast:
-    # <output_root>/<seat>/<date>/ENKI/backtest/backtest_validation.pdf
-    pdf_pages = None
-    if output_root is not None:
-        seat_folder = output_folder(output_root, cfg.seat_name, cfg.prediction_date)
-        backtest_dir = seat_folder / "ENKI" / "backtest"
-        backtest_dir.mkdir(parents=True, exist_ok=True)
-        pdf_pages = PdfPages(backtest_dir / "backtest_validation.pdf")
 
     for tgt in years[2:]:
         tgt = int(tgt)
@@ -1950,7 +2021,6 @@ def backtest_enki(x: dict, horizon_days: Optional[float] = None,
         x_trunc["polls"] = train_polls
         x_trunc["state_results"] = train_state
         x_trunc["run_backtest"] = False
-        x_trunc["output_root"] = None
 
         # Run ENKI on truncated data
         y_trunc = ENKI(x_trunc)
@@ -2080,9 +2150,6 @@ def backtest_enki(x: dict, horizon_days: Optional[float] = None,
             }
             results.append(result)
 
-            if pdf_pages is not None:
-                plots.backtest_validation_plot(y_trunc, result, pdf_pages, tgt, cfg, party=p)
-
         # ----- OPV plots for each pair (both parties' 2CP shares) -----
         if opv_result is not None:
             seat_draws = opv_result.seat_draws
@@ -2107,6 +2174,8 @@ def backtest_enki(x: dict, horizon_days: Optional[float] = None,
                     pred_2cp_A_values = pair_draws[A_col].dropna().values
                     if len(pred_2cp_A_values) > 0:
                         pred_2cp_A = float(np.median(pred_2cp_A_values))
+                        p5_a = float(np.percentile(pred_2cp_A_values, 5))
+                        p95_a = float(np.percentile(pred_2cp_A_values, 95))
 
                         result_A = {
                             "target": tgt,
@@ -2115,16 +2184,15 @@ def backtest_enki(x: dict, horizon_days: Optional[float] = None,
                             "pair": f"{A} v {B}",
                             "type": "opv",
                             "seat_pred_median": pred_2cp_A,
+                            "seat_pred_p05": p5_a,
+                            "seat_pred_p95": p95_a,
                             "seat_actual": actual_2cp,
                             "seat_error": pred_2cp_A - actual_2cp,
                             "seat_error_pct": ((pred_2cp_A - actual_2cp) / actual_2cp * 100.0) if actual_2cp != 0 else float("nan"),
-                            "seat_in_interval": False,
+                            "seat_in_interval": bool(p5_a <= actual_2cp <= p95_a),
                             "forecast_draws": pred_2cp_A_values,
                         }
                         results.append(result_A)
-
-                        if pdf_pages is not None:
-                            plots.backtest_validation_plot(y_trunc, result_A, pdf_pages, tgt, cfg, party=A, pair=f"{A} v {B}")
 
                 # B's 2CP share
                 B_col = f"{B}_2CP_pct"
@@ -2133,6 +2201,8 @@ def backtest_enki(x: dict, horizon_days: Optional[float] = None,
                     if len(pred_2cp_B_values) > 0:
                         pred_2cp_B = float(np.median(pred_2cp_B_values))
                         actual_2cp_B = 100.0 - actual_2cp
+                        p5_b = float(np.percentile(pred_2cp_B_values, 5))
+                        p95_b = float(np.percentile(pred_2cp_B_values, 95))
 
                         result_B = {
                             "target": tgt,
@@ -2141,19 +2211,47 @@ def backtest_enki(x: dict, horizon_days: Optional[float] = None,
                             "pair": f"{A} v {B}",
                             "type": "opv",
                             "seat_pred_median": pred_2cp_B,
+                            "seat_pred_p05": p5_b,
+                            "seat_pred_p95": p95_b,
                             "seat_actual": actual_2cp_B,
                             "seat_error": pred_2cp_B - actual_2cp_B,
                             "seat_error_pct": ((pred_2cp_B - actual_2cp_B) / actual_2cp_B * 100.0) if actual_2cp_B != 0 else float("nan"),
-                            "seat_in_interval": False,
+                            "seat_in_interval": bool(p5_b <= actual_2cp_B <= p95_b),
                             "forecast_draws": pred_2cp_B_values,
                         }
                         results.append(result_B)
 
-                        if pdf_pages is not None:
-                            plots.backtest_validation_plot(y_trunc, result_B, pdf_pages, tgt, cfg, party=B, pair=f"{A} v {B}")
-
-    if pdf_pages is not None:
-        pdf_pages.close()
+            # ----- Booth-level primary vote backtest -----
+            if y_trunc.forecast is not None:
+                fb = y_trunc.forecast.booth_forecast
+                if fb is not None and len(fb):
+                    fb_idx = fb.set_index("booth")
+                    g = actual_booths.copy()
+                    g["_formal"] = g["total_votes"] - g["informal_votes"]
+                    for p in parties:
+                        if p not in g.columns:
+                            continue
+                        g["_pv"] = clean_numeric(g[p])
+                        agg = g.groupby("booth")[["_pv", "_formal"]].sum()
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            booth_actual = (agg["_pv"] / agg["_formal"] * 100.0).replace([np.inf, -np.inf], np.nan)
+                        for booth, actual_share in booth_actual.items():
+                            if booth in fb_idx.index and pd.notna(actual_share):
+                                pred_share = float(fb_idx.loc[booth, "mean"])
+                                results.append({
+                                    "target": tgt,
+                                    "election_date": str(elec_date.date()),
+                                    "party": p,
+                                    "pair": None,
+                                    "type": "booth",
+                                    "booth": booth,
+                                    "seat_pred_median": pred_share,
+                                    "seat_actual": float(actual_share),
+                                    "seat_error": pred_share - float(actual_share),
+                                    "seat_error_pct": ((pred_share - float(actual_share)) / float(actual_share) * 100.0)
+                                    if float(actual_share) != 0 else float("nan"),
+                                    "seat_in_interval": None,
+                                })
 
     return results
 

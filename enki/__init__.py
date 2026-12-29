@@ -5,7 +5,7 @@
 
     Dependency order (each module imports only from those below it):
         helpers -> enki -> config, data -> polls, share_model -> volume_model, onp -> forecast
-        (plots, report live in helpers and are called at write time.)
+        (compute only; nothing is written to disk.)
 """
 from .enki import ENKI, ENKIOutput, cli, main, resolve, backtest_enki
 from .enki import ModelConfig, PollInput, RunOptions

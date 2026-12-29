@@ -14,8 +14,12 @@
   // Path to statewide two-candidate-preferred results CSV. Columns: Election Year, Winning Party, ALP, LNP. Used for OPV backtest validation.
 
   // ModelConfig fields — these change the numbers the model produces.
+  "version": "V4.0",
   "seat_name": "sample",
   // Name of the seat (used for output folder slug).
+  "electorate_name": null,
+  // NSW electorate/district name for the boundary map (e.g. "GOSFORD"). Null = defaults to "EAST HILLS".
+  // Must match a DISTRICTNAME in the NSW Electoral Boundaries API for the map to load.
   "party": "ALP",
   // The party whose booth forecasts/tables are reported. Must be one of parties.
   "parties": ["ALP", "LNP", "GRN", "OTHER"],
@@ -180,14 +184,8 @@
   // Uncertainty attribution.
   "run_opv": true,
   // Run Step 8 OPV count.
-  "make_pdf": true,
-  // Generate strategy PDF (needs reportlab).
-  "pdf_tier_cuts": [0.40, 0.80],
-  // Venue tier cuts.
-  "output_root": "forecast_output",
-  // Root output dir. Null = compute only.
-  "make_plots": true,
-  // Draw plots.
+  "output_root": "website/data",
+  // Root output dir for written results (per-seat subdirs under it). Null = compute only.
   "print_report": true,
   // Print terminal report at end.
   "record_trace": true,
