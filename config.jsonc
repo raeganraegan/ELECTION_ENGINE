@@ -73,16 +73,16 @@
   "include_eps": true,
   // Include booth-election noise in predictive draws.
 
-  // MCMC settings (shortened for testing: 500/500/2/0.95; production normally 2000/2000/4/0.99).
-  "draws": 500,
+  // MCMC settings (production: 2000/2000/4/0.99; for quick tests use 500/500/2/0.95).
+  "draws": 2000,
   // Posterior draws per chain.
-  "tune": 500,
+  "tune": 2000,
   // Tuning iterations per chain.
-  "chains": 2,
+  "chains": 4,
   // Number of MCMC chains.
   "seed": 42,
   // Random seed.
-  "target_accept": 0.95,
+  "target_accept": 0.99,
   // PyMC target_accept for NUTS.
   "rhat_threshold": 1.01,
   // Max acceptable R-hat; warns if exceeded.

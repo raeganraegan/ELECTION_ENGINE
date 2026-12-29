@@ -94,6 +94,12 @@ def write_all(y: ENKIOutput, out_root: str) -> ENKIOutput:
     res = y.forecast
     if res is not None:
         _write_forecast(y, res, cfg, run, out, seat_folder, sources)
+    if y.backtest_results:
+        bt = out / "backtests"
+        bt.mkdir(parents=True, exist_ok=True)
+        rows = pd.DataFrame([{k: v for k, v in r.items() if k != "forecast_draws"} for r in y.backtest_results])
+        rows.to_csv(bt / "backtest_results.csv", index=False)
+        y.files["backtest_results"] = str(bt / "backtest_results.csv")
 
     (out / "inputs_resolved.json").write_text(
         json.dumps({"config": y.config, "run": y.run, "data_sources": sources}, indent=2, default=jsonable),
@@ -115,21 +121,24 @@ def _write_forecast(y: ENKIOutput, res: Forecast, cfg: ModelConfig, run: enki.Ru
                     out: Path, seat_folder: Path, sources: Dict[str, str]) -> None:
     live_out = out / "live_2027"
     live_out.mkdir(parents=True, exist_ok=True)
-    pd.Series(res.params, name="value").to_csv(live_out / "params.csv", index=False)
+    pd.Series(res.params, name="value").rename_axis("param").to_csv(live_out / "params.csv")
     res.booths.to_csv(live_out / "booths.csv", index=False)
     res.tide.to_csv(live_out / "tide.csv", index=False)
     res.booth_forecast.to_csv(live_out / "forecast.csv", index=False)
     res.seat.to_csv(live_out / "seat.csv", index=False)
     if res.diagnostics is not None:
         res.diagnostics.to_csv(live_out / "diagnostics.csv", index=False)
-    if res.attribution is not None:
-        res.attribution.to_csv(live_out / "uncertainty_attribution.csv", index=False)
+    for name, table in (("uncertainty_attribution", res.attribution),
+                        ("booth_uncertainty_attribution", res.booth_attribution),
+                        ("opv_uncertainty_attribution", res.opv_attribution)):
+        if table is not None:
+            table.to_csv(live_out / f"{name}.csv", index=False)
     np.savez_compressed(live_out / "volume_draws.npz", names=np.array(res.booth_names), V=res.volume_matrix)
     np.savez_compressed(live_out / "booth_party_draws.npz", booth_party_draws=res.booth_party_draws,
                         booths=np.array(res.booth_names), parties=np.array(res.party_names))
     if res.trace:
         save_trace(out, res.trace)
-        y.files["trace"] = str(out / "trace.npz")
+        y.files["trace"] = str(out / "draws" / "trace.npz")
     save_actual_primaries(res.prepared_df, cfg.parties, out)
     save_run_meta(out, cfg, sources.get("booth_results", ""), sources.get("polls", ""))
     y.seat_summary.to_csv(out / "seat_primary_summary.csv")

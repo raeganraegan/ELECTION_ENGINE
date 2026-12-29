@@ -786,6 +786,7 @@ def summarise_polls(poll: Union[PollInput, pd.DataFrame], cfg: ModelConfig, stat
         central[np.arange(len(parties)) != i] = (100.0 - poll.central) * others / others.sum()
         onp_central, table = None, None
 
+    raw_target = float(central[i])
     if onp_central is not None:
         full = np.append(central, onp_central)
         if full.sum() > cfg.poll_sum_warn:
@@ -794,6 +795,9 @@ def summarise_polls(poll: Union[PollInput, pd.DataFrame], cfg: ModelConfig, stat
         central, onp_central = full[:-1], float(full[-1])
     else:
         central = 100.0 * central / central.sum()
+    # rescale the target's low/high by the same renormalisation, so they bracket the central share actually used
+    f = float(central[i]) / raw_target if raw_target > 0 else 1.0
+    target = PollInput(float(central[i]), target.low * f, target.high * f)
     return PollSummary(central, onp_central, target, table)
 
 
@@ -824,7 +828,6 @@ class OnpResult:
     p: np.ndarray
     mode: str
     out_parties: List[str]
-    target_scale: np.ndarray
     retain: np.ndarray
     seat_share: Optional[np.ndarray]
 
@@ -834,7 +837,7 @@ def apply_onp(p: np.ndarray, onp_state_pct: Optional[np.ndarray], parties: Seque
     parties = list(parties)
     D = p.shape[0]
     if cfg.onp_mode == "none":
-        return OnpResult(p, "none", parties, np.ones(D), np.zeros(0), None)
+        return OnpResult(p, "none", parties, np.zeros(0), None)
 
     if cfg.onp_mode == "brian":
         brian_default = cfg.brian_default if cfg.brian_default is not None else BRIAN_DEFAULT
@@ -842,7 +845,7 @@ def apply_onp(p: np.ndarray, onp_state_pct: Optional[np.ndarray], parties: Seque
         retain = np.array([1.0 - float(take.get(q, 0.0)) for q in parties])
         onp = (p * (1.0 - retain)[None, None, :]).sum(axis=2)
         return OnpResult(np.concatenate([p * retain[None, None, :], onp[:, :, None]], axis=2), "brian",
-                         parties + ["ONP"], np.full(D, retain[k0]), retain, None)
+                         parties + ["ONP"], retain, None)
 
     if onp_state_pct is None:
         raise ValueError("onp_mode='entry' needs the statewide ONP draws.")
@@ -875,7 +878,7 @@ def apply_onp(p: np.ndarray, onp_state_pct: Optional[np.ndarray], parties: Seque
     onp_booth = p.sum(axis=2, keepdims=True) - p_retained.sum(axis=2, keepdims=True)
 
     out = np.concatenate([p_retained, onp_booth], axis=2)
-    return OnpResult(out, "entry", parties + ["ONP"], 1.0 - s, np.zeros(0), s)
+    return OnpResult(out, "entry", parties + ["ONP"], np.zeros(0), s)
 
 
 # ----------------------------------------------------------------------------- opv (Step 8)
@@ -1464,7 +1467,8 @@ def uncertainty_attribution(st: Stages, k0: int) -> pd.DataFrame:
         rng = np.random.default_rng(cfg.seed + ATTRIBUTION_SEED_OFFSET)
         p = simulate_shares(fit, S_fixed if "poll" in freeze else stw.S, cfg, rng, freeze).p
         Vm = (V_fixed if "volumes" in freeze else vol.V)[:, keep]
-        return 100.0 * np.einsum("db,db->d", Vm, p[:, keep, k0]) / Vm.sum(axis=1) * st.onp.target_scale
+        p = apply_onp(p, stw.onp, list(cfg.parties), k0, cfg, rng).p  # post-ONP, same ONP draws in every scenario
+        return 100.0 * np.einsum("db,db->d", Vm, p[:, keep, k0]) / Vm.sum(axis=1)
 
     runs = [("all layers on", ())] + [(f"switch off: {l}", (l,)) for l in LAYERS] + [("all layers off (point forecast)", LAYERS)]
     rows, base_w = [], None
@@ -1491,8 +1495,8 @@ def uncertainty_attribution_booth(st: Stages, k0: int) -> pd.DataFrame:
     def run(freeze):
         rng = np.random.default_rng(cfg.seed + ATTRIBUTION_SEED_OFFSET)
         p = simulate_shares(fit, S_fixed if "poll" in freeze else stw.S, cfg, rng, freeze).p
-        p_kept = p[:, keep, :]
-        return 100.0 * p_kept[:, :, k0] * st.onp.target_scale[:, None]  # D x B_kept
+        p = apply_onp(p, stw.onp, list(cfg.parties), k0, cfg, rng).p  # post-ONP, same ONP draws in every scenario
+        return 100.0 * p[:, keep, k0]  # D x B_kept
 
     runs = [("all layers on", ())] + [(f"switch off: {l}", (l,)) for l in LAYERS] + [
         ("all layers off (point forecast)", LAYERS)]
@@ -1577,7 +1581,7 @@ def _seat_table(st: Stages, k0: int) -> pd.DataFrame:
 
 def _booth_forecast_table(st: Stages, k0: int) -> pd.DataFrame:
     lo, mid, hi = (float(v) for v in st.cfg.scenario_pct)
-    P = 100.0 * st.sim.p[:, st.keep, k0] * st.onp.target_scale[:, None]
+    P = 100.0 * st.onp.p[:, st.keep, k0]
     q = np.percentile(P, [5, lo, mid, hi, 95], axis=0)
     last_year = int(st.df["year"].max())
     last_share = st.df[st.df["year"] == last_year].set_index("booth")["share"].reindex(st.kept_names).values
@@ -1672,16 +1676,22 @@ def run_forecast(df: pd.DataFrame, state_df: pd.DataFrame, poll: Union[PollInput
             opv_error = repr(e)
             log.warning("OPV step failed: %s", opv_error)
     st = Stages(cfg, df, fit, polls, stw, sim, onp, vol, keep, kept_names, seat_all, last_n, opv)
+    opv_attr = None
+    if run_attribution and opv is not None:
+        try:
+            opv_attr = uncertainty_attribution_opv(st, k0)
+        except Exception as e:
+            log.warning("OPV uncertainty attribution failed (forecast unaffected): %r", e)
 
     return Forecast(
         params=_params(st, k0), booths=_booth_effects_table(st, k0), tide=_tide_table(st),
         booth_forecast=_booth_forecast_table(st, k0), seat=_seat_table(st, k0),
         draws_df=pd.DataFrame(seat_all, columns=onp.out_parties),
-        booth_draws_df=pd.DataFrame(100.0 * sim.p[:, keep, k0] * onp.target_scale[:, None], columns=kept_names),
+        booth_draws_df=pd.DataFrame(100.0 * Pk[:, :, k0], columns=kept_names),
         booth_names=kept_names, volume_matrix=Vk, prepared_df=df, booth_party_draws=Pk * 100.0, party_names=onp.out_parties,
         diagnostics=fit.diag, attribution=uncertainty_attribution(st, k0) if run_attribution else None,
         booth_attribution=uncertainty_attribution_booth(st, k0) if run_attribution else None,
-        opv_attribution=uncertainty_attribution_opv(st, k0) if run_attribution and opv is not None else None,
+        opv_attribution=opv_attr,
         trace=build_trace(st) if record_trace else None,
         opv=opv, opv_error=opv_error)
 
@@ -1689,6 +1699,8 @@ def run_forecast(df: pd.DataFrame, state_df: pd.DataFrame, poll: Union[PollInput
 # ----------------------------------------------------------------------------- input resolution + blackbox
 _DATA_KEYS = ("booth_results", "polls", "state_results", "projected_formal_votes",
               "target_year", "seat_2cp_results")
+# Website-only labels allowed in config.jsonc; accepted and ignored by the model.
+_META_KEYS = ("version", "electorate_name")
 _TUPLE_FIELDS = ("parties", "opv_finalist_exclude", "opv_entrants",
                  "early_keywords", "exclude_booths", "scenario_pct", "plot_ridgeline_keywords")
 
@@ -1796,7 +1808,7 @@ def resolve(x) -> Resolved:
     """x -> typed config, run options, data tables, warnings. Every input problem surfaces here, before any sampling."""
     flat = load_x(x)
     cfg_names, run_names = {f.name for f in fields(ModelConfig)}, {f.name for f in fields(RunOptions)}
-    known = cfg_names | run_names | set(_DATA_KEYS)
+    known = cfg_names | run_names | set(_DATA_KEYS) | set(_META_KEYS)
     unknown = sorted(set(flat) - known)
     if unknown:
         hints = []
@@ -1825,7 +1837,10 @@ def resolve(x) -> Resolved:
     cfg, run = ModelConfig(**cfg_kw), RunOptions(**run_kw)
     warnings_ = validate(cfg, run)
     if run.run_forecast and run.run_opv:
-        warnings_ += check_flows(resolve_flows(cfg), cfg)
+        try:
+            warnings_ += check_flows(resolve_flows(cfg), cfg)
+        except ValueError as e:
+            warnings_.append(f"OPV will fail (forecast unaffected): {e}")
 
     if flat.get("booth_results") is None:
         raise KeyError("ENKI(x): 'booth_results' is required (DataFrame or CSV path).")
@@ -1931,18 +1946,10 @@ def cli(argv: Sequence[str]) -> ENKIOutput:
                 over[k] = v
         else:
             path = a
-    known = {f.name for f in fields(ModelConfig)} | {f.name for f in fields(RunOptions)} | set(_DATA_KEYS)
-    def _strip(d):
-        return {k: v for k, v in d.items() if k in known}
-    if path is None:
-        base = load_x("config.jsonc")
-        base.update(over)
-        y = ENKI(_strip(base))
-    else:
-        x = load_x(path)
-        x.update(over)
-        y = ENKI(_strip(x))
-    output_root = (base if path is None else x).get("output_root")
+    x = load_x(path or "config.jsonc")
+    x.update(over)
+    y = ENKI(x)  # unknown keys raise in resolve()
+    output_root = x.get("output_root")
     if output_root:
         from .helpers import write_all
         write_all(y, output_root)
@@ -1950,309 +1957,108 @@ def cli(argv: Sequence[str]) -> ENKIOutput:
 
 
 # ----------------------------------------------------------------------------- backtest (walk-forward via ENKI on truncated data)
-def backtest_enki(x: dict, horizon_days: Optional[float] = None) -> list[dict]:
+# Live-forecast settings that would leak 2027 assumptions into past elections; set to None per target.
+_BACKTEST_LIVE_ONLY = ("projected_formal_votes", "registered_electors", "total_formal_votes", "target_year", "poll_as_of")
+_BACKTEST_Q = (5.0, 95.0)
+
+
+def _bt_row(tgt: int, elec_date: pd.Timestamp, party: str, kind: str, v: np.ndarray, actual: float,
+            pair: Optional[str] = None, **extra) -> dict:
+    pred = float(np.median(v))
+    lo, hi = (float(q) for q in np.percentile(v, _BACKTEST_Q))
+    err = pred - actual
+    return {"target": tgt, "election_date": str(elec_date.date()), "party": party, "pair": pair, "type": kind,
+            "seat_pred_median": pred, "seat_pred_p05": lo, "seat_pred_p95": hi, "seat_actual": actual,
+            "seat_error": err, "seat_error_pct": err / actual * 100.0 if actual else float("nan"),
+            "seat_in_interval": bool(lo <= actual <= hi), **extra}
+
+
+def backtest_enki(x, horizon_days: Optional[float] = None) -> list[dict]:
     """Walk-forward backtest: run ENKI on truncated data for each past election.
 
-    For each target election year T (from 3rd election onward in booth data):
-      1. Truncates booth_results to years < T
-      2. Truncates polls to dates < election_date[T] (minus horizon if given)
-      3. Uses state_results for years < T as history
-      4. Calls ENKI(x_truncated) -- identical code path to live forecast
-      5. Computes forecast vs actual for every party (primary vote) and every pair (OPV flows)
-      6. Writes validation results to a multi-page PDF inside <output_root>/<seat>/<date>/ENKI/backtest/
-
-    Returns list of per-target result dicts.
+    For each target election year T (3rd election onward in booth data):
+      1. booth_results / state_results truncated to years < T; polls to dates <= election_date[T] - horizon_days.
+      2. Live-only settings (fixed volumes, target_year, poll_as_of) are dropped, so volumes come from the
+         volume model; election_date / prediction_date are set to T's election and the cutoff.
+      3. ENKI(x_truncated) -- same code path as the live forecast (attribution and trace off).
+      4. Scores seat primary (every party), seat 2CP (only against real seat_2cp_results) and booth primary.
+    Actuals go through prepare_booths, so booth_merge / exclude_booths / OTHER match the forecast.
+    Returns one dict per (target, party[, pair | booth]).
     """
-    r = resolve(x)
-    cfg, run, data = r.cfg, r.run, r.data
-
-    booths_df = data["booth_results"].dropna(subset=["year"]).copy()
-    polls_df = data["polls"]
-    state_df = data["state_results"]
-
+    flat = load_x(x)
+    r = resolve(flat)
+    cfg, data = r.cfg, r.data
+    polls_df, state_df = data["polls"], data["state_results"]
+    if not isinstance(polls_df, pd.DataFrame):
+        log.warning("Backtest needs a dated polls table, not a single PollInput; skipped.")
+        return []
     if "election_date" not in state_df.columns:
-        raise ValueError("state_df must have 'election_date' column for backtest.")
-
+        raise ValueError("state_results must have an 'election_date' column for backtest.")
+    booths_df = data["booth_results"].dropna(subset=["year"]).copy()
+    booths_df["year"] = booths_df["year"].astype(int)
     years = sorted(int(y) for y in booths_df["year"].unique())
     if len(years) < 3:
-        log.warning("Backtest needs at least 3 election years in booth data "
-                    "(2 for training, 1 target).")
+        log.warning("Backtest needs at least 3 election years in booth data (2 for training, 1 target).")
         return []
 
     elec_dates = {int(y): pd.Timestamp(d) for y, d in zip(state_df["year"], state_df["election_date"])}
     parties = list(cfg.parties)
-    flows = resolve_flows(cfg)
-
-    results = []
+    polls_all = polls_df.copy()
+    polls_all["date"] = pd.to_datetime(polls_all["date"])
+    seat_2cp = data.get("seat_2cp_results")
+    results: list = []
 
     for tgt in years[2:]:
-        tgt = int(tgt)
         elec_date = elec_dates[tgt]
-
-        # Truncate booth data to years strictly before target
-        train_booths = booths_df[booths_df["year"] < tgt].copy()
-        if train_booths.empty:
-            continue
-
-        # Truncate polls to dates before target election date
-        train_polls = polls_df.copy()
-        train_polls["date"] = pd.to_datetime(train_polls["date"])
-        cutoff = elec_date
-        if horizon_days is not None:
-            cutoff = elec_date - pd.Timedelta(days=horizon_days)
-        train_polls = train_polls[train_polls["date"] <= cutoff]
+        cutoff = elec_date - pd.Timedelta(days=horizon_days) if horizon_days is not None else elec_date
+        train_polls = polls_all[polls_all["date"] <= cutoff]
         if train_polls.empty:
-            log.warning(f"[Backtest] Target {tgt}: no polls before cutoff, skipping.")
+            log.warning("[Backtest] Target %d: no polls before cutoff, skipping.", tgt)
             continue
 
-        # Truncate state data to years < target (history only for model fit)
-        train_state = state_df[state_df["year"] < tgt].copy()
-        if train_state.empty:
+        x_trunc = {**flat, **dict.fromkeys(_BACKTEST_LIVE_ONLY)}
+        x_trunc.update(booth_results=booths_df[booths_df["year"] < tgt], polls=train_polls,
+                       state_results=state_df[state_df["year"] < tgt], election_date=str(elec_date.date()),
+                       prediction_date=str(cutoff.date()), run_backtest=False, run_attribution=False, record_trace=False)
+        fc = ENKI(x_trunc).forecast
+        if fc is None:
             continue
+        act = prepare_booths(booths_df[booths_df["year"] == tgt], cfg)
 
-        # Build truncated input dict (ENKI accepts DataFrames directly).
-        # Only keep keys that are valid ModelConfig/RunOptions/data keys.
-        # run_backtest=False so the recursive ENKI call does not recurse into backtest.
-        cfg_names = {f.name for f in fields(ModelConfig)}
-        run_names = {f.name for f in fields(RunOptions)}
-        valid_keys = cfg_names | run_names | set(_DATA_KEYS)
-        x_trunc = {k: v for k, v in x.items() if k in valid_keys}
-        x_trunc["booth_results"] = train_booths
-        x_trunc["polls"] = train_polls
-        x_trunc["state_results"] = train_state
-        x_trunc["run_backtest"] = False
-
-        # Run ENKI on truncated data
-        y_trunc = ENKI(x_trunc)
-        if y_trunc.forecast is None:
-            continue
-
-        # Get actual booth data for target year
-        actual_booths = booths_df[booths_df["year"] == tgt]
-        if actual_booths.empty:
-            continue
-
-        actual_booths = actual_booths.copy()
-        for c in ["total_votes", "informal_votes"]:
-            if c in actual_booths.columns:
-                actual_booths[c] = clean_numeric(actual_booths[c])
-        actual_n = (actual_booths["total_votes"] - actual_booths["informal_votes"]).astype(float).values
-
-        # Compute actual primary shares per party from booth votes
-        party_votes = {}
+        # seat primary, every modelled party
         for p in parties:
-            if p in actual_booths.columns:
-                actual_booths[p] = clean_numeric(actual_booths[p])
-                party_votes[p] = float(actual_booths[p].sum())
-        actual_primary_shares = {p: float(party_votes[p] / actual_n.sum() * 100.0) for p in party_votes}
+            if p in fc.draws_df.columns:
+                v = fc.draws_df[p].to_numpy()
+                results.append(_bt_row(tgt, elec_date, p, "primary", v, float(act[f"y_{p}"].sum() / act["n"].sum() * 100.0),
+                                       forecast_draws=v))
 
-        # Compute actual OPV 2CP per pair from seat_2cp_results data (if available)
-        seat_2cp_df = data.get("seat_2cp_results")
-        actual_opv_2cp = {}
-        pair_list = []
-        if seat_2cp_df is not None:
-            seat_2cp_df = seat_2cp_df.copy()
-            seat_2cp_df["Election Year"] = seat_2cp_df["Election Year"].astype(int)
+        # seat 2CP, scored only against the real 2CP result (no model-derived "actuals")
+        if fc.opv is not None and seat_2cp is not None:
+            row = seat_2cp[seat_2cp["Election Year"].astype(int) == tgt]
+            sd = fc.opv.seat_draws
             for i, A in enumerate(parties):
-                for B in parties[i+1:]:
-                    pair_key = f"{min(A, B)}_vs_{max(A, B)}"
-                    row = seat_2cp_df[seat_2cp_df["Election Year"] == tgt]
-                    if row.empty:
+                for B in parties[i + 1:]:
+                    if row.empty or A not in row.columns or B not in row.columns:
                         continue
-                    if A not in row.columns or B not in row.columns:
+                    tot = float(row[A].iloc[0]) + float(row[B].iloc[0])
+                    m = sd["pair"].isin([f"{A} v {B}", f"{B} v {A}"])
+                    if tot <= 0 or not m.any():
                         continue
-                    A_share = float(row[A].iloc[0])
-                    B_share = float(row[B].iloc[0])
-                    total = A_share + B_share
-                    if total > 0:
-                        actual_opv_2cp[pair_key] = A_share / total * 100.0
-                    pair_list.append((A, B))
-        else:
-            # Fall back to computing from booth votes + flow tables
-            for i, A in enumerate(parties):
-                for B in parties[i+1:]:
-                    pair_key = f"{min(A, B)}_vs_{max(A, B)}"
-                    if pair_key not in flows:
-                        continue
-                    pair_list.append((A, B))
-                    flow_table = flows[pair_key]
-                    first, second = pair_key.split("_vs_")
+                    a_act = float(row[A].iloc[0]) / tot * 100.0
+                    for q, q_act in ((A, a_act), (B, 100.0 - a_act)):
+                        v = sd.loc[m, f"{q}_2CP_pct"].dropna().to_numpy()
+                        if len(v):
+                            results.append(_bt_row(tgt, elec_date, q, "opv", v, q_act, pair=f"{A} v {B}", forecast_draws=v))
 
-                    A_2cp = party_votes.get(A, 0)
-                    B_2cp = party_votes.get(B, 0)
-
-                    for source in parties:
-                        if source == A or source == B:
-                            continue
-                        if source in actual_booths.columns:
-                            actual_booths[source] = clean_numeric(actual_booths[source])
-                            source_votes = float(actual_booths[source].sum())
-                        else:
-                            source_votes = 0
-                        if source_votes == 0:
-                            continue
-
-                        flow_row = None
-                        for src_key in flow_table:
-                            if str(src_key).upper() == source.upper():
-                                flow_row = flow_table[src_key]
-                                break
-                        if flow_row is None:
-                            continue
-
-                        to_first, to_second, _ = flow_row
-                        if first == A:
-                            to_A, to_B = to_first, to_second
-                        else:
-                            to_A, to_B = to_second, to_first
-
-                        A_2cp += source_votes * to_A
-                        B_2cp += source_votes * to_B
-
-                    total_2cp = A_2cp + B_2cp
-                    if total_2cp > 0:
-                        actual_opv_2cp[pair_key] = A_2cp / total_2cp * 100.0
-
-        # Get forecast results
-        seat_summary = y_trunc.seat_summary
-        if seat_summary is None:
-            continue
-
-        opv_result = y_trunc.opv
-
-        # ----- Primary vote plots for each party -----
+        # booth primary, every modelled party, from that party's own booth draws
+        bidx = {b: j for j, b in enumerate(fc.booth_names)}
         for p in parties:
-            if p not in seat_summary.index:
+            if p not in fc.party_names:
                 continue
-            pred_share = float(seat_summary["mean"].loc[p])
-            actual_share = actual_primary_shares.get(p)
-            if actual_share is None:
-                continue
-
-            seat_error = pred_share - actual_share
-            seat_error_pct = (seat_error / actual_share * 100.0) if actual_share != 0 else float("nan")
-            seat_in_interval = False
-            if "p5" in seat_summary.columns and "p95" in seat_summary.columns:
-                seat_in_interval = bool(seat_summary["p5"].loc[p] <= actual_share <= seat_summary["p95"].loc[p])
-
-            result = {
-                "target": tgt,
-                "election_date": str(elec_date.date()),
-                "party": p,
-                "pair": None,
-                "type": "primary",
-                "seat_pred_median": pred_share,
-                "seat_actual": actual_share,
-                "seat_error": seat_error,
-                "seat_error_pct": seat_error_pct,
-                "seat_in_interval": seat_in_interval,
-                "forecast_draws": y_trunc.forecast.draws_df[p].dropna().values if y_trunc.forecast is not None and y_trunc.forecast.draws_df is not None else None,
-            }
-            results.append(result)
-
-        # ----- OPV plots for each pair (both parties' 2CP shares) -----
-        if opv_result is not None:
-            seat_draws = opv_result.seat_draws
-            if seat_draws is None or "pair" not in seat_draws.columns:
-                continue
-
-            for A, B in pair_list:
-                pair_key = f"{min(A, B)}_vs_{max(A, B)}"
-                actual_2cp = actual_opv_2cp.get(pair_key)
-                if actual_2cp is None:
-                    continue
-
-                pair_mask = seat_draws["pair"].isin([f"{A} v {B}", f"{B} v {A}"])
-                if not pair_mask.any():
-                    continue
-
-                pair_draws = seat_draws[pair_mask]
-
-                # A's 2CP share
-                A_col = f"{A}_2CP_pct"
-                if A_col in pair_draws.columns:
-                    pred_2cp_A_values = pair_draws[A_col].dropna().values
-                    if len(pred_2cp_A_values) > 0:
-                        pred_2cp_A = float(np.median(pred_2cp_A_values))
-                        p5_a = float(np.percentile(pred_2cp_A_values, 5))
-                        p95_a = float(np.percentile(pred_2cp_A_values, 95))
-
-                        result_A = {
-                            "target": tgt,
-                            "election_date": str(elec_date.date()),
-                            "party": A,
-                            "pair": f"{A} v {B}",
-                            "type": "opv",
-                            "seat_pred_median": pred_2cp_A,
-                            "seat_pred_p05": p5_a,
-                            "seat_pred_p95": p95_a,
-                            "seat_actual": actual_2cp,
-                            "seat_error": pred_2cp_A - actual_2cp,
-                            "seat_error_pct": ((pred_2cp_A - actual_2cp) / actual_2cp * 100.0) if actual_2cp != 0 else float("nan"),
-                            "seat_in_interval": bool(p5_a <= actual_2cp <= p95_a),
-                            "forecast_draws": pred_2cp_A_values,
-                        }
-                        results.append(result_A)
-
-                # B's 2CP share
-                B_col = f"{B}_2CP_pct"
-                if B_col in pair_draws.columns:
-                    pred_2cp_B_values = pair_draws[B_col].dropna().values
-                    if len(pred_2cp_B_values) > 0:
-                        pred_2cp_B = float(np.median(pred_2cp_B_values))
-                        actual_2cp_B = 100.0 - actual_2cp
-                        p5_b = float(np.percentile(pred_2cp_B_values, 5))
-                        p95_b = float(np.percentile(pred_2cp_B_values, 95))
-
-                        result_B = {
-                            "target": tgt,
-                            "election_date": str(elec_date.date()),
-                            "party": B,
-                            "pair": f"{A} v {B}",
-                            "type": "opv",
-                            "seat_pred_median": pred_2cp_B,
-                            "seat_pred_p05": p5_b,
-                            "seat_pred_p95": p95_b,
-                            "seat_actual": actual_2cp_B,
-                            "seat_error": pred_2cp_B - actual_2cp_B,
-                            "seat_error_pct": ((pred_2cp_B - actual_2cp_B) / actual_2cp_B * 100.0) if actual_2cp_B != 0 else float("nan"),
-                            "seat_in_interval": bool(p5_b <= actual_2cp_B <= p95_b),
-                            "forecast_draws": pred_2cp_B_values,
-                        }
-                        results.append(result_B)
-
-            # ----- Booth-level primary vote backtest -----
-            if y_trunc.forecast is not None:
-                fb = y_trunc.forecast.booth_forecast
-                if fb is not None and len(fb):
-                    fb_idx = fb.set_index("booth")
-                    g = actual_booths.copy()
-                    g["_formal"] = g["total_votes"] - g["informal_votes"]
-                    for p in parties:
-                        if p not in g.columns:
-                            continue
-                        g["_pv"] = clean_numeric(g[p])
-                        agg = g.groupby("booth")[["_pv", "_formal"]].sum()
-                        with np.errstate(divide="ignore", invalid="ignore"):
-                            booth_actual = (agg["_pv"] / agg["_formal"] * 100.0).replace([np.inf, -np.inf], np.nan)
-                        for booth, actual_share in booth_actual.items():
-                            if booth in fb_idx.index and pd.notna(actual_share):
-                                pred_share = float(fb_idx.loc[booth, "mean"])
-                                results.append({
-                                    "target": tgt,
-                                    "election_date": str(elec_date.date()),
-                                    "party": p,
-                                    "pair": None,
-                                    "type": "booth",
-                                    "booth": booth,
-                                    "seat_pred_median": pred_share,
-                                    "seat_actual": float(actual_share),
-                                    "seat_error": pred_share - float(actual_share),
-                                    "seat_error_pct": ((pred_share - float(actual_share)) / float(actual_share) * 100.0)
-                                    if float(actual_share) != 0 else float("nan"),
-                                    "seat_in_interval": None,
-                                })
-
+            P = fc.booth_party_draws[:, :, fc.party_names.index(p)]
+            for rw in act.itertuples(index=False):
+                j = bidx.get(rw.booth)
+                if j is not None:
+                    results.append(_bt_row(tgt, elec_date, p, "booth", P[:, j], float(getattr(rw, f"y_{p}") / rw.n * 100.0),
+                                           booth=rw.booth))
     return results
-
-
