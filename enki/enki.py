@@ -11,14 +11,12 @@ from __future__ import annotations
 import difflib
 import json
 import logging
-import math
 import re
 import sys
 from dataclasses import asdict, dataclass, field, fields
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple, Union
-from xml.sax.saxutils import escape
 
 import numpy as np
 import pandas as pd
@@ -34,7 +32,7 @@ except ImportError:
 log = logging.getLogger("enki")
 
 # ----------------------------------------------------------------------------- constants / presets
-LAYERS = ("poll", "params", "tide", "booth", "volumes")
+LAYERS = ("poll", "params", "tide", "booth", "volumes", "onp")
 SCENARIOS = ("worst", "average", "best")
 ONP_MODES = ("none", "brian", "entry")
 TIDE_PROCESSES = ("ar1", "random_walk")
@@ -139,6 +137,7 @@ class ModelConfig:
 
     registered_electors: Optional[float]
     total_formal_votes: Optional[float]
+    total_formal_votes_sd: float
     expected_turnout_rate: float
     informal_rate_fallback: float
     election_cycle_years: float
@@ -154,7 +153,7 @@ class ModelConfig:
     vol_kappa_beta: float
 
     onp_mode: str
-    onp_state_denominator: bool
+    onp_entry_weights: Dict[str, float]
     brian_transfer: Optional[Dict[str, float]]
     onp_seat_ratio_median: float
     onp_seat_ratio_sdlog: float
@@ -267,6 +266,12 @@ def validate(cfg: ModelConfig, run: RunOptions) -> List[str]:
                 err.append(f"brian_transfer[{p!r}] must be between 0 and 1.")
     elif cfg.brian_transfer is not None:
         warn.append("brian_transfer is set but onp_mode is not 'brian'; it is ignored.")
+    if cfg.onp_mode == "entry":
+        w = cfg.onp_entry_weights or {}
+        if any(float(v) < 0.0 for v in w.values()) or not any(float(w.get(q, 0.0)) > 0.0 for q in P):
+            err.append(f"onp_entry_weights must be >= 0 with at least one positive weight on a modelled party {P}.")
+    if float(cfg.total_formal_votes_sd) < 0.0:
+        err.append("total_formal_votes_sd must be >= 0.")
     if not 0.0 <= float(cfg.onp_max_seat_share) <= 1.0:
         err.append("onp_max_seat_share must be between 0 and 1.")
     if float(cfg.onp_seat_ratio_median) <= 0.0 or float(cfg.onp_seat_ratio_sdlog) < 0.0:
@@ -309,13 +314,6 @@ def read_frame(v, name: str) -> pd.DataFrame:
 def clean_numeric(s: pd.Series) -> pd.Series:
     """'1,234' -> 1234.0; anything unparseable -> NaN."""
     return pd.to_numeric(s.astype(str).str.replace(",", "", regex=False), errors="coerce")
-
-
-def combine_parties(polls: pd.DataFrame, groups: Dict[str, Sequence[str]]) -> pd.DataFrame:
-    p = polls.copy()
-    for new, cols in groups.items():
-        p[new] = p[[c for c in cols if c in p.columns]].fillna(0).sum(axis=1)
-    return p
 
 
 def booth_types(df: pd.DataFrame, cfg: ModelConfig) -> Dict[str, int]:
@@ -401,8 +399,7 @@ def prepare_booths(booths: pd.DataFrame, cfg: ModelConfig) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def state_matrix(state_df: pd.DataFrame, parties: Sequence[str], years: Sequence[int],
-                 onp_in_denominator: bool = False) -> pd.DataFrame:
+def state_matrix(state_df: pd.DataFrame, parties: Sequence[str], years: Sequence[int]) -> pd.DataFrame:
     full = state_df.set_index("year")
     absent_cols = [p for p in parties if p not in full.columns]
     if absent_cols:
@@ -413,13 +410,7 @@ def state_matrix(state_df: pd.DataFrame, parties: Sequence[str], years: Sequence
     S = full.loc[list(years), list(parties)].astype(float)
     if not (1.0 < S.values.max() < 100.0):
         raise ValueError("State shares must be percentages (e.g. 36.97), not fractions.")
-    denom = S.sum(axis=1)
-    if onp_in_denominator:
-        if "ONP" not in full.columns:
-            raise ValueError("onp_state_denominator needs an ONP column in state_results.")
-        if "ONP" not in parties:
-            denom = denom + full.loc[list(years), "ONP"].astype(float)
-    return S.div(denom, axis=0) * 100.0
+    return S.div(S.sum(axis=1), axis=0) * 100.0
 
 
 # ----------------------------------------------------------------------------- share model (Steps 0, 1, 3, 4)
@@ -445,7 +436,7 @@ def build_design(df: pd.DataFrame, cfg: ModelConfig, state_df: pd.DataFrame) -> 
     years = sorted(int(y) for y in df["year"].unique())
     if len(years) < 2:
         raise ValueError("Need at least two elections to fit the model.")
-    S = state_matrix(state_df, parties, years, cfg.onp_state_denominator)
+    S = state_matrix(state_df, parties, years)
     logS = np.log(S.values / 100.0)
     x_center = logS.mean(axis=0)
     booth_names = sorted(df["booth"].unique())
@@ -474,6 +465,11 @@ def empirical_scales(df: pd.DataFrame, cfg: ModelConfig) -> Tuple[float, float]:
     log.info("Auto prior scales for %s: seat tide std %.3f -> sigma_d %.3f | booth std %.3f -> sigma_eps %.3f",
              cfg.seat_name, seat_std, sigma_d, float(np.mean(booth_stds)) if booth_stds else 0.0, sigma_eps)
     return sigma_d, sigma_eps
+
+
+def _zs(a):
+    """Centre across the last (party) axis: sum-to-zero. Works on numpy arrays and pytensor tensors."""
+    return a - a.mean(axis=-1, keepdims=True)
 
 
 def tide_innovation_scale(rho, random_walk: bool):
@@ -531,12 +527,11 @@ def fit_share_model(df: pd.DataFrame, cfg: ModelConfig, state_df: pd.DataFrame) 
     est_rho = (cfg.d_persist is None) and not random_walk
     coords = {"booth": des.booth_names, "year": des.years, "obs": np.arange(N), "party": parties}
 
-    # Slope prior: mu_beta_k ~ N(1, 0.25) per party; no sum-to-zero constraint and
-    # no reference-party beta = 0, so a statewide swing flows through beta * x* into
-    # every booth unless the data strongly override it.
-    default_mu, default_sd = 1.0, 0.25
-    prior_mu = np.array([float(priors.get(p, (default_mu, default_sd))[0]) for p in parties], dtype=float)
-    prior_sd = np.array([float(priors.get(p, (default_mu, default_sd))[1]) for p in parties], dtype=float)
+    # Every party keeps a free slope (no reference beta = 0), so every party's statewide swing enters.
+    # Softmax only sees differences between parties, so the cross-party LEVEL of m, alpha, d and eps is
+    # pinned by sum-to-zero (_zs); without it that level is set by priors alone and the sampler struggles.
+    prior_mu = np.array([priors[p][0] for p in parties], dtype=float)
+    prior_sd = np.array([priors[p][1] for p in parties], dtype=float)
 
     with pm.Model(coords=coords):
         mu_beta = pm.Normal("mu_beta", mu=prior_mu, sigma=prior_sd, shape=K, dims="party")
@@ -547,14 +542,15 @@ def fit_share_model(df: pd.DataFrame, cfg: ModelConfig, state_df: pd.DataFrame) 
             "beta_matrix", mu_beta[None, :] + beta_z * sigma_beta[None, :], dims=("booth", "party"))
 
         m_raw = pm.Normal("m_raw", mu=m0, sigma=cfg.m_prior_sd, shape=K)
-        m = pm.Deterministic("m", m_raw - m_raw.mean(), dims="party")
+        m = pm.Deterministic("m", _zs(m_raw), dims="party")
 
+        # sqrt(2): the config scales describe a two-party log-ratio, whose variance is twice one party's.
         sigma_alpha = pm.HalfNormal("sigma_alpha", sigma=cfg.sigma_alpha_sd / np.sqrt(2.0), dims="party")
         sigma_d = pm.LogNormal("sigma_d", mu=float(np.log(sigma_d_med) - 0.5 * np.log(2.0)), sigma=cfg.sigma_d_sdlog, dims="party")
         sigma_eps = pm.HalfNormal("sigma_eps", sigma=sigma_eps_sc / np.sqrt(2.0), dims="party")
 
         alpha_z = pm.Normal("alpha_z_raw", 0.0, 1.0, dims=("booth", "party"))
-        alpha = pm.Deterministic("alpha_b", alpha_z * sigma_alpha, dims=("booth", "party"))
+        alpha = pm.Deterministic("alpha_b", _zs(alpha_z * sigma_alpha), dims=("booth", "party"))
 
         if cfg.use_correlated_errors:
             chol, _, stds = pm.LKJCholeskyCov("chol_cov", eta=cfg.lkj_eta, n=K, sd_dist=pm.HalfNormal.dist(sigma=1.0), compute_corr=True)
@@ -576,16 +572,10 @@ def fit_share_model(df: pd.DataFrame, cfg: ModelConfig, state_df: pd.DataFrame) 
         steps = [sigma_d * d_z[0, :]]
         for t in range(1, T):
             steps.append(rho * steps[-1] + innov * sigma_d * d_z[t, :])
-        d_t = pm.Deterministic("d_t", pt.stack(steps, axis=0), dims=("year", "party"))
-
-        eps = pm.Deterministic("eps", eps_z * sigma_eps, dims=("obs", "party"))
-
-        raw_eta = (m[None, :] + alpha[des.booth_idx]
-                   + beta_matrix[des.booth_idx] * des.x[des.year_idx] + d_t[des.year_idx] + eps)
-
-        max_logit_bound = 3.5
-        eta = pm.Deterministic("eta", max_logit_bound * pt.arcsinh(raw_eta / max_logit_bound))
-
+        d_t = pm.Deterministic("d_t", _zs(pt.stack(steps, axis=0)), dims=("year", "party"))
+        eps = pm.Deterministic("eps", _zs(eps_z * sigma_eps), dims=("obs", "party"))
+        eta = (m[None, :] + alpha[des.booth_idx]
+               + beta_matrix[des.booth_idx] * des.x[des.year_idx] + d_t[des.year_idx] + eps)
         pm.Multinomial("y_obs", n=n_obs, p=pm.math.softmax(eta, axis=-1), observed=des.Y)
         idata = pm.sample(draws=cfg.draws, tune=cfg.tune, chains=cfg.chains, target_accept=cfg.target_accept,
                           random_seed=cfg.seed, return_inferencedata=True)
@@ -637,7 +627,7 @@ def simulate_shares(fit: ShareFit, S_next_pct: np.ndarray, cfg: ModelConfig, rng
     D, B, K = dr["alpha"].shape
 
     S = np.clip(np.asarray(S_next_pct, dtype=float), cfg.share_clip_floor, None)
-    S = S / 100.0 if cfg.onp_state_denominator else S / S.sum(axis=1, keepdims=True)
+    S = S / S.sum(axis=1, keepdims=True)
     x_next = np.log(S) - fit.x_center
 
     z_d, z_eps = rng.standard_normal((D, K)), rng.standard_normal((D, B, K))
@@ -646,19 +636,15 @@ def simulate_shares(fit: ShareFit, S_next_pct: np.ndarray, cfg: ModelConfig, rng
         z_eps = np.einsum("dkj,dbj->dbk", dr["corr_chol"], z_eps)
     rho = np.asarray(dr["rho"], dtype=float)[:, None]
     innov = tide_innovation_scale(rho, cfg.tide_process == "random_walk")
-    d_next = rho * dr["d"][:, -1, :] + innov * dr["sigma_d"] * z_d * (0.0 if "tide" in freeze else 1.0)
+    d_next = rho * dr["d"][:, -1, :] + _zs(innov * dr["sigma_d"] * z_d) * (0.0 if "tide" in freeze else 1.0)
 
     bx = dr["beta"] * x_next
     lin_party = bx + d_next
     lin = dr["beta_matrix"] * x_next[:, None, :] + d_next[:, None, :]
 
-    raw_eta = dr["m"][:, None, :] + dr["alpha"] + lin
-    if cfg.include_eps:
-        raw_eta = raw_eta + dr["sigma_eps"][:, None, :] * z_eps * (0.0 if "booth" in freeze else 1.0)
-
-    max_logit_bound = 3.5
-    eta = max_logit_bound * np.arcsinh(raw_eta / max_logit_bound)
-
+    eta = dr["m"][:, None, :] + dr["alpha"] + lin
+    if cfg.include_eps and "booth" not in freeze:
+        eta = eta + _zs(dr["sigma_eps"][:, None, :] * z_eps)
     eta = eta - eta.max(axis=2, keepdims=True)
     e = np.exp(eta)
     Km = K - 1
@@ -744,8 +730,7 @@ def time_horizon_sd(prediction_date: Optional[str], election_date: str, gamma: f
 def summarise_polls(poll: Union[PollInput, pd.DataFrame], cfg: ModelConfig, state_df: pd.DataFrame) -> PollSummary:
     parties = list(cfg.parties)
     i = parties.index(cfg.party)
-    needs_onp = cfg.onp_mode == "entry" or cfg.onp_state_denominator
-    why = "onp_mode='entry'" if cfg.onp_mode == "entry" else "onp_state_denominator=True"
+    needs_onp = cfg.onp_mode == "entry"
 
     if isinstance(poll, pd.DataFrame):
         miss = [p for p in parties if p not in poll.columns]
@@ -760,7 +745,7 @@ def summarise_polls(poll: Union[PollInput, pd.DataFrame], cfg: ModelConfig, stat
         onp_central: Optional[float] = None
         if needs_onp:
             if not has_onp:
-                raise ValueError(f"{why} needs an ONP column in the polls table (and OTHER must exclude ONP).")
+                raise ValueError("onp_mode='entry' needs an ONP column in the polls table (and OTHER must exclude ONP).")
             onp_central = weighted_average(poll, "ONP", cfg, scale).central
         elif has_onp:
             try:
@@ -770,14 +755,14 @@ def summarise_polls(poll: Union[PollInput, pd.DataFrame], cfg: ModelConfig, stat
             if onp_c > 0.5:
                 kept = 100.0 * central[i] / (central.sum() + onp_c)
                 dropped = 100.0 * central[i] / central.sum()
-                log.warning("ONE NATION IS BEING DROPPED FROM THE STATEWIDE POLLS: polls have ONP at %.1f%% but neither "
-                            "onp_mode='entry' nor onp_state_denominator is on, so the other parties are scaled up. "
+                log.warning("ONE NATION IS BEING DROPPED FROM THE STATEWIDE POLLS: polls have ONP at %.1f%% but "
+                            "onp_mode is not 'entry', so the other parties are scaled up. "
                             "%s statewide poll share: %.1f%% with ONP kept vs %.1f%% as modelled.",
                             onp_c, cfg.party, kept, dropped)
         table = poll_weight_table(poll, cols, cfg)
     else:
         if needs_onp:
-            raise ValueError(f"{why} needs a polls table with an ONP column; a single PollInput has no ONP.")
+            raise ValueError("onp_mode='entry' needs a polls table with an ONP column; a single PollInput has no ONP.")
         target = poll
         last = state_matrix(state_df, parties, [int(state_df["year"].max())]).values[0]
         others = np.delete(last, i)
@@ -816,9 +801,7 @@ def draw_statewide(summ: PollSummary, cfg: ModelConfig, D: int, rng: np.random.G
         onp = None
     else:
         X = rng.dirichlet(conc * np.append(summ.central, summ.onp_central) / 100.0, size=D) * 100.0
-        S, onp = X[:, :-1], X[:, -1]
-        if not cfg.onp_state_denominator:
-            S = 100.0 * S / S.sum(axis=1, keepdims=True)
+        S, onp = 100.0 * X[:, :-1] / X[:, :-1].sum(axis=1, keepdims=True), X[:, -1]
     return StatewideDraws(S, onp, summ.central, summ.target, np.array([se_poll, cfg.poll_house_sd, h_sd, se * 100.0]), float(conc))
 
 
@@ -832,53 +815,36 @@ class OnpResult:
     seat_share: Optional[np.ndarray]
 
 
-def apply_onp(p: np.ndarray, onp_state_pct: Optional[np.ndarray], parties: Sequence[str], k0: int,
-              cfg: ModelConfig, rng: np.random.Generator) -> OnpResult:
-    parties = list(parties)
-    D = p.shape[0]
+def apply_onp(p: np.ndarray, onp_state_pct: Optional[np.ndarray], V: np.ndarray, cfg: ModelConfig,
+              rng: np.random.Generator, freeze_ratio: bool = False) -> OnpResult:
+    """S6 One Nation. p: D x B x K booth shares, V: D x B booth volumes.
+
+    'brian': ONP takes a fixed fraction of each party's vote.
+    'entry': ONP gets a seat share s = ratio x statewide ONP (ratio ~ LogNormal(median, sdlog)). It is spread over
+    booths in proportion to the donor pool sum_k w_k p_bk (volume-weighted, so the seat total is exactly s) and taken
+    PROPORTIONALLY from each booth's other parties. Which parties lose ground to ONP statewide is already in the polls
+    (non-ONP shares are renormalised), so the weights only shape the booth geography and never take votes twice.
+    There is no history for ONP at this scale, so this step is prior-driven, not fitted.
+    """
+    parties = list(cfg.parties)
     if cfg.onp_mode == "none":
         return OnpResult(p, "none", parties, np.zeros(0), None)
-
     if cfg.onp_mode == "brian":
-        brian_default = cfg.brian_default if cfg.brian_default is not None else BRIAN_DEFAULT
-        take = cfg.brian_transfer or brian_default
+        take = cfg.brian_transfer or (cfg.brian_default if cfg.brian_default is not None else BRIAN_DEFAULT)
         retain = np.array([1.0 - float(take.get(q, 0.0)) for q in parties])
-        onp = (p * (1.0 - retain)[None, None, :]).sum(axis=2)
-        return OnpResult(np.concatenate([p * retain[None, None, :], onp[:, :, None]], axis=2), "brian",
-                         parties + ["ONP"], retain, None)
-
+        onp = (p * (1.0 - retain)).sum(axis=2, keepdims=True)
+        return OnpResult(np.concatenate([p * retain, onp], axis=2), "brian", parties + ["ONP"], retain, None)
     if onp_state_pct is None:
         raise ValueError("onp_mode='entry' needs the statewide ONP draws.")
 
-    ratio = np.exp(np.log(cfg.onp_seat_ratio_median) + cfg.onp_seat_ratio_sdlog * rng.standard_normal(D))
-    s = np.clip(ratio * np.asarray(onp_state_pct, dtype=float) / 100.0, 0.0, cfg.onp_max_seat_share)
-
-    default_entry_weights = {
-        "LNP": 0.50, "LIB": 0.50, "NAT": 0.50,
-        "ALP": 0.35,
-        "OTHER": 0.12, "OTH": 0.12,
-        "GRN": 0.03
-    }
-    weights_dict = getattr(cfg, "onp_entry_weights", None) or default_entry_weights
-    w_base = np.array([float(weights_dict.get(q, 0.10)) for q in parties], dtype=float)
-    w_base = w_base / w_base.sum()
-
-    conc = getattr(cfg, "opv_flow_conc", 133.0) or 133.0
-    alpha = np.maximum(w_base, FLOW_FLOOR) * float(conc)
-    w_draws = rng.dirichlet(alpha, size=D)
-
-    B = p.shape[1]
-    weighted_pool = (p * w_draws[:, None, :]).sum(axis=2, keepdims=True)
-    mean_pool = np.maximum(weighted_pool.mean(axis=1, keepdims=True), 1e-6)
-    booth_onp_share = s[:, None, None] * (weighted_pool / mean_pool)
-    booth_onp_share = np.clip(booth_onp_share, 0.0, 0.50)
-
-    deduction = booth_onp_share * (w_draws[:, None, :] * p / np.maximum(weighted_pool, 1e-6))
-    p_retained = np.maximum(0.0, p - deduction)
-    onp_booth = p.sum(axis=2, keepdims=True) - p_retained.sum(axis=2, keepdims=True)
-
-    out = np.concatenate([p_retained, onp_booth], axis=2)
-    return OnpResult(out, "entry", parties + ["ONP"], np.zeros(0), s)
+    z = 0.0 if freeze_ratio else rng.standard_normal(p.shape[0])
+    s = np.clip(cfg.onp_seat_ratio_median * np.exp(cfg.onp_seat_ratio_sdlog * z) * np.asarray(onp_state_pct, dtype=float) / 100.0,
+                0.0, cfg.onp_max_seat_share)
+    w = np.array([float(cfg.onp_entry_weights.get(q, 0.0)) for q in parties])
+    g = (p * w).sum(axis=2)
+    g = g / np.maximum((V * g).sum(axis=1, keepdims=True) / np.maximum(V.sum(axis=1, keepdims=True), 1e-9), 1e-9)
+    onp_b = np.clip(s[:, None] * g, 0.0, 0.95)[:, :, None]
+    return OnpResult(np.concatenate([p * (1.0 - onp_b), onp_b], axis=2), "entry", parties + ["ONP"], np.zeros(0), s)
 
 
 # ----------------------------------------------------------------------------- opv (Step 8)
@@ -1226,13 +1192,15 @@ class VolumeResult:
     vfit: Optional[VolumeFit] = None
 
 
-def projected_votes_from_electors(df: pd.DataFrame, cfg: ModelConfig) -> pd.Series:
+def expected_total_votes(df: pd.DataFrame, cfg: ModelConfig) -> Optional[float]:
+    """Seat formal-vote anchor: total_formal_votes, else registered_electors x turnout x (1 - informal rate), else None."""
+    if cfg.total_formal_votes is not None:
+        return float(cfg.total_formal_votes)
     if cfg.registered_electors is None:
-        raise ValueError("registered_electors is required (set cfg.registered_electors).")
+        return None
     total, informal = df["total_votes"].sum(), df["informal_votes"].sum()
     informal_rate = informal / total if total > 0 else cfg.informal_rate_fallback
-    latest = df[df["year"] == df["year"].max()].set_index("booth")["n"]
-    return latest / latest.sum() * (cfg.registered_electors * cfg.expected_turnout_rate * (1.0 - informal_rate))
+    return float(cfg.registered_electors * cfg.expected_turnout_rate * (1.0 - informal_rate))
 
 
 def fit_volume_model(df: pd.DataFrame, cfg: ModelConfig) -> VolumeFit:
@@ -1311,66 +1279,39 @@ def simulate_volumes(vfit: VolumeFit, D: int, cfg: ModelConfig, rng: np.random.G
 
 def resolve_volumes(df: pd.DataFrame, names: list, cfg: ModelConfig, D: int, rng: np.random.Generator,
                     projected: Optional[pd.Series] = None, target_year: Optional[int] = None) -> VolumeResult:
-    last_year = int(df["year"].max())
-    last_n = df[df["year"] == last_year].set_index("booth")["n"].reindex(names)
+    """S5. projected_formal_votes are used as-is. Otherwise the volume model gives booth shares (early-vote trend +
+    booth noise). If a seat total is known (total_formal_votes, else from registered_electors) each draw is rescaled to
+    total x LogNormal(0, total_formal_votes_sd); otherwise the model's own projected total is kept."""
+    last_n = df[df["year"] == df["year"].max()].set_index("booth")["n"].reindex(names)
     active = last_n.fillna(0.0).values > 0
-
-    # Fixed total volume: overall volume V is pre-entered; each booth gets a probabilistic chunk K*V
-    # where K ~ Dirichlet(alpha) and alpha is built from historical booth shares.
-    if cfg.total_formal_votes is not None:
-        total = float(cfg.total_formal_votes)
-        shares = (last_n / last_n.sum()).fillna(0.0).values.astype(float)
-        act_shares = shares[active]
-        act_shares = act_shares / act_shares.sum()
-        alpha = act_shares * 100.0                # Dirichlet concentration over active booths only
-        K = rng.dirichlet(alpha, size=D)          # (D, n_active) probabilistic chunks summing to 1
-        V = np.zeros((D, len(names)))
-        V[:, active] = K * total
-        return VolumeResult(V, "fixed_total", active, None)
-
-    if projected is not None or cfg.registered_electors is not None:
-        fixed = projected if projected is not None else projected_votes_from_electors(df, cfg)
-        w = fixed.reindex(names).fillna(last_n).fillna(0.0).values.astype(float)
-        return VolumeResult(np.tile(w, (D, 1)), "projected" if projected is not None else "electors", w > 0)
+    if projected is not None:
+        w = projected.reindex(names).fillna(last_n).fillna(0.0).values.astype(float)
+        return VolumeResult(np.tile(w, (D, 1)), "projected", w > 0)
 
     vfit = fit_volume_model(df, cfg)
     if vfit.names != names:
         raise RuntimeError("Booth order differs between share and volume models.")
-    return VolumeResult(simulate_volumes(vfit, D, cfg, rng, target_year=target_year, active=active), "modelled", active, vfit)
+    V = simulate_volumes(vfit, D, cfg, rng, target_year=target_year, active=active)
+    total = expected_total_votes(df, cfg)
+    if total is None:
+        return VolumeResult(V, "modelled", active, vfit)
+    T = total * np.exp(cfg.total_formal_votes_sd * rng.standard_normal(D))
+    return VolumeResult(V / V.sum(axis=1, keepdims=True) * T[:, None], "modelled_x_total", active, vfit)
 
 
 # ----------------------------------------------------------------------------- pipeline (S0-S8 registry + trace)
-PIPELINE_STEPS: List[Dict[str, Any]] = [
-    dict(id="S0", name="Prep", pos=(2.0, 6.0), what="counts -> shares; statewide log-swing",
-         eq="x_kt = ln S_kt - mean_t ln S_kt", inputs="booth_results, state_results", outputs="x (T x K), S_hist",
-         trace=["s0_years", "s0_parties", "s0_state_pct", "s0_x", "s0_x_center"]),
-    dict(id="S1", name="Fit", pos=(5.4, 6.0), what="posterior of the multinomial-logit model",
-         eq="eta = m + alpha_b + beta_b*x + d_t + eps", inputs="Y, x, priors", outputs="theta^(i), i = 1..D",
-         trace=["s1_beta", "s1_rho", "s1_sigma_d", "s1_sigma_alpha", "s1_sigma_eps", "s1_m", "s1_prior_beta", "s1_diag"]),
-    dict(id="S2", name="Polls", pos=(2.0, 3.4), what="weighted poll average + error budget -> statewide share draws",
-         eq="S ~ Dir(conc * s_hat);  se^2 = se_poll^2 + house^2 + g^2 tau", inputs="polls, dates, config", outputs="S^(i) (D x K)",
-         trace=["s2_se_parts", "s2_conc", "s2_central", "s2_central_onp", "s2_S_next", "s2_onp_state"]),
-    dict(id="S3", name="Tide", pos=(5.4, 3.4), what="statewide swing + seat tide -> party-level shift",
-         eq="lin = beta*(ln S - c) + rho*d_T + sqrt(1-rho^2)*sigma_d*z", inputs="theta, S", outputs="lin (D x K)",
-         trace=["s3_x_next", "s3_bx", "s3_d_next", "s3_lin", "s3_d_hist_mean", "s3_d_hist_p05", "s3_d_hist_p95", "s3_bx_hist"]),
-    dict(id="S4", name="Booths", pos=(8.8, 3.4), what="booth-level shares (softmax)",
-         eq="p_b = softmax(m + alpha_b + lin + eps_b)", inputs="lin, alpha, eps", outputs="p_b (D x B x K)",
-         trace=["s4_p_pre", "s4_booths", "s4_last_party_share"]),
-    dict(id="S5", name="Volumes", pos=(2.0, 0.9), what="formal votes per booth",
-         eq="V ~ Mult(T', Dir(kappa * softmax(a + tau' early)))", inputs="booth history | electors | projections", outputs="V (D x B)",
-         trace=["s5_V", "s5_hist_totals", "s5_last_n", "s5_mode"]),
-    dict(id="S6", name="ONP", pos=(12.2, 3.4), what="One Nation entry / vote transfer (mass-conserving)",
-         eq="p'_k = (1-f_k) p_k ;  p'_ONP = sum_k f_k p_k", inputs="p_b, f or S_ONP", outputs="p'_b (D x B x K+1)",
-         trace=["s6_mode", "s6_retain"]),
-    dict(id="S7", name="Seat", pos=(8.8, 0.9), what="volume-weighted seat shares and percentiles",
-         eq="s_k = sum_b V_b p'_kb / sum_b V_b", inputs="V, p'_b", outputs="seat shares (D x K+1)",
-         trace=["s7_seat_draws", "s7_out_parties"]),
-    dict(id="S8", name="OPV", pos=(12.2, 0.9), what="finalists + preference flows -> 2CP, exhaustion, P(win)", optional=True,
-         eq="2CP_a = (v_a + sum_k f_ka v_k) / (v_a + v_b + sum_k (f_ka + f_kb) v_k)", inputs="V, p'_b, flow tables", outputs="2CP, exhausted, winner",
-         trace=["s8_eligible", "s8_pair", "s8_2cp", "s8_exhausted", "s8_winner"]),
-]
-PIPELINE_EDGES = [("S0", "S1", "solid"), ("S1", "S3", "solid"), ("S2", "S3", "solid"), ("S3", "S4", "solid"),
-                  ("S4", "S6", "solid"), ("S6", "S7", "solid"), ("S5", "S7", "solid"), ("S6", "S8", "solid"), ("S5", "S8", "solid"), ("S0", "S5", "dashed")]
+# Trace signals each stage must record (S8 is optional: absent when OPV is off or failed).
+PIPELINE_TRACE: Dict[str, Tuple[str, List[str]]] = {
+    "S0": ("Prep", ["s0_years", "s0_parties", "s0_state_pct", "s0_x", "s0_x_center"]),
+    "S1": ("Fit", ["s1_beta", "s1_rho", "s1_sigma_d", "s1_sigma_alpha", "s1_sigma_eps", "s1_m", "s1_prior_beta", "s1_diag"]),
+    "S2": ("Polls", ["s2_se_parts", "s2_conc", "s2_central", "s2_central_onp", "s2_S_next", "s2_onp_state"]),
+    "S3": ("Tide", ["s3_x_next", "s3_bx", "s3_d_next", "s3_lin", "s3_d_hist_mean", "s3_d_hist_p05", "s3_d_hist_p95", "s3_bx_hist"]),
+    "S4": ("Booths", ["s4_p_pre", "s4_booths", "s4_last_party_share"]),
+    "S5": ("Volumes", ["s5_V", "s5_hist_totals", "s5_last_n", "s5_mode"]),
+    "S6": ("ONP", ["s6_mode", "s6_retain"]),
+    "S7": ("Seat", ["s7_seat_draws", "s7_out_parties"]),
+    "S8": ("OPV", ["s8_eligible", "s8_pair", "s8_2cp", "s8_exhausted", "s8_winner"]),
+}
 
 
 @dataclass
@@ -1429,8 +1370,12 @@ def build_trace(st: Stages) -> Dict[str, Any]:
 def check_trace(trace: Optional[dict]) -> List[str]:
     if not trace:
         return ["trace is empty: the process report has nothing to draw."]
-    return [f"trace step {s['id']} ({s['name']}) is missing: {', '.join(k for k in s['trace'] if k not in trace)}"
-            for s in PIPELINE_STEPS if any(k not in trace for k in s["trace"]) and not (s.get("optional") and not any(k in trace for k in s["trace"]))]
+    out = []
+    for sid, (name, keys) in PIPELINE_TRACE.items():
+        missing = [k for k in keys if k not in trace]
+        if missing and not (sid == "S8" and len(missing) == len(keys)):
+            out.append(f"trace step {sid} ({name}) is missing: {', '.join(missing)}")
+    return out
 
 
 # ----------------------------------------------------------------------------- forecast (Forecast + run_forecast)
@@ -1457,112 +1402,51 @@ class Forecast:
     opv_error: Optional[str] = None
 
 
-def uncertainty_attribution(st: Stages, k0: int) -> pd.DataFrame:
+def _band(x) -> Dict[str, float]:
+    p05, p50, p95 = (float(v) for v in np.percentile(x, [5, 50, 95]))
+    return {"p05": p05, "p50": p50, "p95": p95, "width_90": p95 - p05}
+
+
+def uncertainty_attribution(st: Stages, k0: int, with_opv: bool):
+    """Rerun S3-S8 with each uncertainty layer switched off (one at a time, then all).
+
+    Returns 90%-band tables (seat primary, booth primary, seat 2CP or None) for the target party. Every scenario
+    reuses the same seed, so rows differ only by the layer switched off. An OPV failure drops only the 2CP table.
+    """
     cfg, fit, stw, vol, keep = st.cfg, st.fit, st.stw, st.vol, st.keep
     D = fit.n_draws
     S_fixed = np.tile(np.asarray(stw.central, dtype=float), (D, 1))
+    onp_fixed = None if stw.onp is None else np.full(D, float(st.polls.onp_central))
     V_fixed = np.tile(np.median(vol.V, axis=0), (D, 1))
-
-    def run(freeze):
+    flows = resolve_flows(cfg) if with_opv else None
+    col = f"{cfg.party.upper()}_2CP_pct"
+    seat, booth, opv = [], [], ([] if with_opv else None)
+    for name, freeze in [("all layers on", ())] + [(f"switch off: {l}", (l,)) for l in LAYERS] + [("all layers off (point forecast)", LAYERS)]:
         rng = np.random.default_rng(cfg.seed + ATTRIBUTION_SEED_OFFSET)
-        p = simulate_shares(fit, S_fixed if "poll" in freeze else stw.S, cfg, rng, freeze).p
-        Vm = (V_fixed if "volumes" in freeze else vol.V)[:, keep]
-        p = apply_onp(p, stw.onp, list(cfg.parties), k0, cfg, rng).p  # post-ONP, same ONP draws in every scenario
-        return 100.0 * np.einsum("db,db->d", Vm, p[:, keep, k0]) / Vm.sum(axis=1)
-
-    runs = [("all layers on", ())] + [(f"switch off: {l}", (l,)) for l in LAYERS] + [("all layers off (point forecast)", LAYERS)]
-    rows, base_w = [], None
-    for name, freeze in runs:
-        x = run(freeze)
-        p05, p50, p95 = np.percentile(x, [5, 50, 95])
-        w = float(p95 - p05)
-        base_w = w if base_w is None else base_w
-        rows.append({"scenario": name, "p05": p05, "p50": p50, "p95": p95, "width_90": w, "sd": float(x.std()),
-                     "width_cut_pts": base_w - w, "width_cut_pct": 100.0 * (base_w - w) / base_w if base_w else np.nan})
-    return pd.DataFrame(rows)
-
-
-def uncertainty_attribution_booth(st: Stages, k0: int) -> pd.DataFrame:
-    """Per-booth 90% band width with each uncertainty layer switched off.
-
-    Returns one row per (booth, scenario) with p05/p50/p95 on the booth's primary
-    share (post-ONP), for the target party k0.
-    """
-    cfg, fit, stw, vol, keep, keep_names = st.cfg, st.fit, st.stw, st.vol, st.keep, st.kept_names
-    D = fit.n_draws
-    S_fixed = np.tile(np.asarray(stw.central, dtype=float), (D, 1))
-
-    def run(freeze):
-        rng = np.random.default_rng(cfg.seed + ATTRIBUTION_SEED_OFFSET)
-        p = simulate_shares(fit, S_fixed if "poll" in freeze else stw.S, cfg, rng, freeze).p
-        p = apply_onp(p, stw.onp, list(cfg.parties), k0, cfg, rng).p  # post-ONP, same ONP draws in every scenario
-        return 100.0 * p[:, keep, k0]  # D x B_kept
-
-    runs = [("all layers on", ())] + [(f"switch off: {l}", (l,)) for l in LAYERS] + [
-        ("all layers off (point forecast)", LAYERS)]
-    results = {}
-    for name, freeze in runs:
-        results[name] = run(freeze)
-
-    rows = []
-    for bi, booth in enumerate(keep_names):
-        for name, freeze in runs:
-            x = results[name][:, bi]
-            p05, p50, p95 = np.percentile(x, [5, 50, 95])
-            rows.append({"booth": booth, "scenario": name, "p05": float(p05), "p50": float(p50),
-                         "p95": float(p95), "width_90": float(p95 - p05)})
-    return pd.DataFrame(rows)
-
-
-def uncertainty_attribution_opv(st: Stages, k0: int) -> pd.DataFrame:
-    """Per-layer 90% band width on seat-wide 2CP share for the target party.
-
-    Re-runs compute_opv with each uncertainty layer switched off, then measures
-    the width of the 90% band on the target party's 2CP share.
-    """
-    cfg, fit, stw, vol, keep, keep_names = st.cfg, st.fit, st.stw, st.vol, st.keep, st.kept_names
-    D = fit.n_draws
-    S_fixed = np.tile(np.asarray(stw.central, dtype=float), (D, 1))
-    V_fixed = np.tile(np.median(vol.V, axis=0), (D, 1))
-
-    def run(freeze):
-        rng = np.random.default_rng(cfg.seed + OPV_SEED_OFFSET)
-        p = simulate_shares(fit, S_fixed if "poll" in freeze else stw.S, cfg, rng, freeze).p
-        onp_res = apply_onp(p, stw.onp, list(cfg.parties), k0, cfg, rng)
-        p_kept = onp_res.p[:, keep, :]
-        Vm = (V_fixed if "volumes" in freeze else vol.V)[:, keep]
-        opv = compute_opv(Vm, p_kept * 100.0, onp_res.out_parties, keep_names, cfg,
-                          resolve_flows(cfg), rng)
-        return opv.seat_draws
-
-    runs = [("all layers on", ())] + [(f"switch off: {l}", (l,)) for l in LAYERS] + [
-        ("all layers off (point forecast)", LAYERS)]
-    results = {}
-    for name, freeze in runs:
-        results[name] = run(freeze)
-
-    rows = []
-    target_party = cfg.party.upper()
-    for name, freeze in runs:
-        sd = results[name]
-        col = f"{target_party}_2CP_pct"
-        if col not in sd.columns:
-            matching = [c for c in sd.columns if c.startswith(target_party) and c.endswith("_2CP_pct")]
-            col = matching[0] if matching else None
-        if col is not None and col in sd.columns:
-            vals = sd[col].dropna().values
-            if len(vals) > 0:
-                p05, p50, p95 = np.percentile(vals, [5, 50, 95])
-                w = float(p95 - p05)
-            else:
-                p05, p50, p95, w = np.nan, np.nan, np.nan, np.nan
-        else:
-            p05, p50, p95, w = np.nan, np.nan, np.nan, np.nan
-        rows.append({"scenario": name, "p05": float(p05) if not np.isnan(p05) else np.nan,
-                     "p50": float(p50) if not np.isnan(p50) else np.nan,
-                     "p95": float(p95) if not np.isnan(p95) else np.nan,
-                     "width_90": w})
-    return pd.DataFrame(rows)
+        poll_off = "poll" in freeze
+        p = simulate_shares(fit, S_fixed if poll_off else stw.S, cfg, rng, freeze).p
+        V = V_fixed if "volumes" in freeze else vol.V
+        o = apply_onp(p, onp_fixed if poll_off else stw.onp, V, cfg, rng, freeze_ratio="onp" in freeze)
+        P, Vk = o.p[:, keep, :], V[:, keep]
+        x = 100.0 * np.einsum("db,db->d", Vk, P[:, :, k0]) / Vk.sum(axis=1)
+        seat.append({"scenario": name, **_band(x), "sd": float(x.std())})
+        q = np.percentile(100.0 * P[:, :, k0], [5, 50, 95], axis=0)
+        booth += [{"booth": b, "scenario": name, "p05": q[0, j], "p50": q[1, j], "p95": q[2, j], "width_90": q[2, j] - q[0, j]}
+                  for j, b in enumerate(st.kept_names)]
+        if opv is not None:
+            try:
+                sd = compute_opv(Vk, 100.0 * P, o.out_parties, st.kept_names, cfg, flows,
+                                 np.random.default_rng(cfg.seed + OPV_SEED_OFFSET)).seat_draws
+                v = sd[col].dropna().to_numpy() if col in sd.columns else np.zeros(0)
+                opv.append({"scenario": name, **(_band(v) if len(v) else dict.fromkeys(("p05", "p50", "p95", "width_90"), np.nan))})
+            except Exception as e:
+                log.warning("OPV uncertainty attribution failed (forecast unaffected): %r", e)
+                opv = None
+    seat = pd.DataFrame(seat)
+    base = float(seat["width_90"].iloc[0])
+    seat["width_cut_pts"] = base - seat["width_90"]
+    seat["width_cut_pct"] = 100.0 * seat["width_cut_pts"] / base if base else np.nan
+    return seat, pd.DataFrame(booth), (pd.DataFrame(opv) if opv is not None else None)
 
 
 def _seat_table(st: Stages, k0: int) -> pd.DataFrame:
@@ -1655,11 +1539,8 @@ def run_forecast(df: pd.DataFrame, state_df: pd.DataFrame, poll: Union[PollInput
     polls = summarise_polls(poll, cfg, state_df)
     stw = draw_statewide(polls, cfg, D, rng)
     sim = simulate_shares(fit, stw.S, cfg, rng)
-    onp = apply_onp(sim.p, stw.onp, parties, k0, cfg, rng)
-    if cfg.onp_mode == "brian":
-        take = cfg.brian_transfer
-        log.info("BrianMode ON: ONP takes %s of each party's vote.", take if take else "the default share")
     vol = resolve_volumes(df, fit.booth_names, cfg, D, rng, projected_formal_votes, target_year)
+    onp = apply_onp(sim.p, stw.onp, vol.V, cfg, rng)
 
     keep = np.where(vol.active)[0]
     kept_names = [fit.booth_names[i] for i in keep]
@@ -1676,12 +1557,7 @@ def run_forecast(df: pd.DataFrame, state_df: pd.DataFrame, poll: Union[PollInput
             opv_error = repr(e)
             log.warning("OPV step failed: %s", opv_error)
     st = Stages(cfg, df, fit, polls, stw, sim, onp, vol, keep, kept_names, seat_all, last_n, opv)
-    opv_attr = None
-    if run_attribution and opv is not None:
-        try:
-            opv_attr = uncertainty_attribution_opv(st, k0)
-        except Exception as e:
-            log.warning("OPV uncertainty attribution failed (forecast unaffected): %r", e)
+    attr = uncertainty_attribution(st, k0, opv is not None) if run_attribution else (None, None, None)
 
     return Forecast(
         params=_params(st, k0), booths=_booth_effects_table(st, k0), tide=_tide_table(st),
@@ -1689,9 +1565,7 @@ def run_forecast(df: pd.DataFrame, state_df: pd.DataFrame, poll: Union[PollInput
         draws_df=pd.DataFrame(seat_all, columns=onp.out_parties),
         booth_draws_df=pd.DataFrame(100.0 * Pk[:, :, k0], columns=kept_names),
         booth_names=kept_names, volume_matrix=Vk, prepared_df=df, booth_party_draws=Pk * 100.0, party_names=onp.out_parties,
-        diagnostics=fit.diag, attribution=uncertainty_attribution(st, k0) if run_attribution else None,
-        booth_attribution=uncertainty_attribution_booth(st, k0) if run_attribution else None,
-        opv_attribution=opv_attr,
+        diagnostics=fit.diag, attribution=attr[0], booth_attribution=attr[1], opv_attribution=attr[2],
         trace=build_trace(st) if record_trace else None,
         opv=opv, opv_error=opv_error)
 
@@ -1709,7 +1583,6 @@ _TUPLE_FIELDS = ("parties", "opv_finalist_exclude", "opv_entrants",
 class ENKIOutput:
     forecast: Optional[Forecast] = None
     seat_summary: Optional[pd.DataFrame] = None
-    opv: Optional[Any] = None
     config: Dict[str, Any] = field(default_factory=dict)
     run: Dict[str, Any] = field(default_factory=dict)
     data_sources: Dict[str, str] = field(default_factory=dict)
@@ -1882,8 +1755,10 @@ def resolve(x) -> Resolved:
     pfv = flat.get("projected_formal_votes")
     if pfv is not None:
         data["projected_formal_votes"] = pfv if isinstance(pfv, pd.Series) else pd.Series(pfv, dtype=float)
-        if cfg.registered_electors is not None:
-            warnings_.append("projected_formal_votes AND registered_electors are both set: projected_formal_votes wins.")
+        if cfg.registered_electors is not None or cfg.total_formal_votes is not None:
+            warnings_.append("projected_formal_votes is set: total_formal_votes / registered_electors are ignored.")
+    elif cfg.total_formal_votes is not None and cfg.registered_electors is not None:
+        warnings_.append("total_formal_votes AND registered_electors are both set: total_formal_votes wins.")
     data["target_year"] = flat.get("target_year")
     return Resolved(data, cfg, run, warnings_, src)
 
@@ -1916,7 +1791,6 @@ def ENKI(x) -> ENKIOutput:
         res = run_forecast(df, state_df, data["polls"], cfg, data.get("projected_formal_votes"), data.get("target_year"),
                            run.run_attribution, run.record_trace, run.run_opv)
         y.forecast, y.trace = res, res.trace
-        y.opv = res.opv
         if res.opv_error:
             y.warnings.append(f"OPV step failed (forecast unaffected): {res.opv_error}")
         if res.opv is not None:
@@ -2050,15 +1924,20 @@ def backtest_enki(x, horizon_days: Optional[float] = None) -> list[dict]:
                         if len(v):
                             results.append(_bt_row(tgt, elec_date, q, "opv", v, q_act, pair=f"{A} v {B}", forecast_draws=v))
 
-        # booth primary, every modelled party, from that party's own booth draws
+        # booth primary, every modelled party, from that party's own booth draws. baseline_pred is the naive
+        # benchmark: the booth's last result + ENKI's own forecast seat swing (uniform swing).
         bidx = {b: j for j, b in enumerate(fc.booth_names)}
+        prev = fc.prepared_df[fc.prepared_df["year"] == fc.prepared_df["year"].max()].set_index("booth")
         for p in parties:
             if p not in fc.party_names:
                 continue
             P = fc.booth_party_draws[:, :, fc.party_names.index(p)]
+            swing = float(np.median(fc.draws_df[p])) - float(prev[f"y_{p}"].sum() / prev["n"].sum() * 100.0)
             for rw in act.itertuples(index=False):
                 j = bidx.get(rw.booth)
-                if j is not None:
-                    results.append(_bt_row(tgt, elec_date, p, "booth", P[:, j], float(getattr(rw, f"y_{p}") / rw.n * 100.0),
-                                           booth=rw.booth))
+                if j is None:
+                    continue
+                base = float(prev.at[rw.booth, f"y_{p}"] / prev.at[rw.booth, "n"] * 100.0) + swing if rw.booth in prev.index else np.nan
+                results.append(_bt_row(tgt, elec_date, p, "booth", P[:, j], float(getattr(rw, f"y_{p}") / rw.n * 100.0),
+                                       booth=rw.booth, baseline_pred=base))
     return results

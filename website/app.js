@@ -80,14 +80,27 @@ function setupSeatPicker(seatNames, selected) {
     load(sel.value);
   };
   const dateEl = document.getElementById("date-picker");
-  if (dateEl && manifest.prediction_date) dateEl.textContent = manifest.prediction_date;
+  if (dateEl) {
+    dateEl.innerHTML = "";
+    const dates = [];
+    if (manifest.prediction_date) dates.push(manifest.prediction_date);
+    (history || []).forEach(r => { if (r.date && !dates.includes(r.date)) dates.push(r.date); });
+    dates.forEach(d => {
+      const o = document.createElement("option");
+      o.value = d;
+      o.textContent = d;
+      if (d === manifest.prediction_date) o.selected = true;
+      dateEl.appendChild(o);
+    });
+    dateEl.onchange = () => { /* date filter applied on next rebuild */ };
+  }
 }
 
 function coerce(rows) {
   if (!rows) return;
   for (const r of rows) {
     for (const k of Object.keys(r)) {
-      if (k === "booth" || k === "scenario" || k === "pair" || k === "winner" || k === "source" ||
+      if (k === "booth" || k === "scenario" || k === "pair" || k === "party" || k === "winner" || k === "source" ||
           k === "candidate" || k === "basis" || k === "key" || k === "date" || k === "Unnamed: 0") continue;
       r[k] = num(r[k]);
     }
@@ -95,22 +108,6 @@ function coerce(rows) {
 }
 
 function colorFor(party) { return PARTY_COLORS[party] || "#6b7280"; }
-
-function render() {
-  const steps = [
-    renderMeta, renderKPIs, renderElectorateMap, renderSeatPlot,
-    renderAttribution, renderAttributionGlossary, renderBoothPlot, renderBoothTable,
-    renderBoothAttribution, renderBoothBacktest, renderOpvAttribution, renderOpvBacktest,
-    renderBoothVolume, renderBoothSwing, renderOPV, renderBacktest, renderReport,
-  ];
-  for (const fn of steps) {
-    try { fn(); } catch (e) { console.error("ENKI render step failed:", fn.name, e); }
-  }
-  setupTabs();
-  setupSeatAccordion();
-  setupBoothAccordion();
-  setupOpvAccordion();
-}
 
 function renderElectorateMap() {
   const wrap = document.getElementById("electorate-map-wrap");
@@ -120,13 +117,12 @@ function renderElectorateMap() {
 
   const boundary = manifest.electorate_boundary;
   const electorate = manifest.electorate_name || "Seat";
+  nameEl.textContent = electorate;
 
   if (!boundary || !boundary.features || boundary.features.length === 0) {
     wrap.style.display = "none";
     return;
   }
-
-  nameEl.textContent = electorate;
 
   mapDiv.style.position = mapDiv.style.position || 'relative';
   mapDiv.style.height = '320px';
@@ -149,7 +145,7 @@ function renderElectorateMap() {
 
   try {
     const map = L.map('electorate-map', { zoomControl: true, scrollWheelZoom: false });
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+    L.tileLayer('https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png?key=cb1_5wvx_1_4b82cc1d9f3dd63f80595ca0', {
       attribution: '(c) CartoDB, (c) OpenStreetMap contributors',
       maxZoom: 18,
     }).addTo(map);
@@ -159,6 +155,7 @@ function renderElectorateMap() {
     }).addTo(map);
 
     map.fitBounds(geoJson.getBounds().pad(0.15));
+    map.setZoom(map.getZoom() + 1);
     map.invalidateSize();
     setTimeout(() => map.invalidateSize(), 100);
     setTimeout(() => map.invalidateSize(), 500);
@@ -166,6 +163,22 @@ function renderElectorateMap() {
   } catch (e) {
     mapDiv.innerHTML = `<p class="note" style="padding:10px">Map failed to load: ${escapeHtml(e.message)}</p>`;
   }
+}
+
+function render() {
+  const steps = [
+    renderMeta, renderKPIs, renderElectorateMap, renderSeatPlot,
+    renderAttribution, renderAttributionGlossary, renderBoothPlot, renderBoothTable,
+    renderBoothAttribution, renderBoothBacktest, renderOpvAttribution, renderOpvBacktest,
+    renderBoothVolume, renderBoothSwing, renderOPV, renderBacktest, renderReport,
+  ];
+  for (const fn of steps) {
+    try { fn(); } catch (e) { console.error("ENKI render step failed:", fn.name, e); }
+  }
+  setupTabs();
+  setupSeatAccordion();
+  setupBoothAccordion();
+  setupOpvAccordion();
 }
 
 function setupSeatAccordion() {
@@ -980,13 +993,18 @@ function renderReport() {
     const ess = getParam("ess_bulk_min") ?? 0;
     const div = getParam("divergences") ?? 0;
 
+    const winPct = Number.isFinite(winProb) ? (100 * winProb).toFixed(1) : "-";
     const kpi = `
     <div class="kpi-grid">
-      <div class="kpi"><div class="v">${Number.isFinite(winProb) ? (100 * winProb).toFixed(1) : "-"}%</div><div class="l">${escapeHtml(target)} win probability</div></div>
+      <div class="kpi"><div class="v">${winPct}%</div><div class="l">${escapeHtml(target)} win probability</div></div>
       <div class="kpi"><div class="v">${Number.isFinite(pairProb) ? (100 * pairProb).toFixed(0) : "-"}%</div><div class="l">Report pairing ${escapeHtml(String(pair))}</div></div>
       <div class="kpi"><div class="v">${Number.isFinite(rhat) ? rhat.toFixed(3) : "-"}</div><div class="l">Max R-hat</div></div>
       <div class="kpi"><div class="v">${Number.isFinite(div) ? div.toFixed(0) : "-"}</div><div class="l">Divergences</div></div>
     </div>`;
+
+    const winCallout = winPct !== "-"
+      ? `<p class="note" style="text-align:center;font-size:1.25rem;font-weight:700;color:#161f32;margin:8px 0;">${escapeHtml(target)} chance of winning: <span class="ok">${winPct}%</span></p>`
+      : `<p class="note" style="text-align:center;font-size:1.25rem;font-weight:700;color:#161f32;margin:8px 0;">${escapeHtml(target)} chance of winning: <span class="bad">n/a</span></p>`;
 
     let precinct = `<table>
       <thead><tr><th>Venue</th><th>Projected votes</th><th>${escapeHtml(target)} 2CP</th><th>90% range</th><th>Exhaustion</th><th>P(win venue)</th></tr></thead>
@@ -1029,7 +1047,7 @@ function renderReport() {
     aff += "</tbody></table><p class='note'>Seat-wide flows; rows without a flow table use the prior.</p>";
 
     html =
-      block("Result", kpi) +
+      block("Result", winCallout + kpi) +
       block("Precinct matrix (top 12 by projected votes)", precinct) +
       block("Uncertainty attribution", attr) +
       block("Preference affinities", aff);

@@ -17,13 +17,14 @@
   "version": "V4.0",
   "seat_name": "sample",
   // Name of the seat (used for output folder slug).
-  "electorate_name": null,
+  "electorate_name": "EAST HILLS",
   // NSW electorate/district name for the boundary map (e.g. "GOSFORD"). Null = defaults to "EAST HILLS".
   // Must match a DISTRICTNAME in the NSW Electoral Boundaries API for the map to load.
   "party": "ALP",
   // The party whose booth forecasts/tables are reported. Must be one of parties.
   "parties": ["ALP", "LNP", "GRN", "OTHER"],
-  // Modelled jointly. LAST party is the reference category (fixed beta=0). Put OTHER last.
+  // Modelled jointly. Every party has its own swing slope (beta); booth/tide/noise effects sum to zero across parties.
+  // The LAST party is only the baseline for the gamma / alpha tables (put OTHER last).
   "election_date": "2027-03-13",
   // Date of the target election (YYYY-MM-DD).
   "prediction_date": null,
@@ -111,11 +112,14 @@
   "share_clip_floor": 0.001,
   // Statewide shares clipped to at least this fraction.
 
-  // Formal votes per booth. Priority: total_formal_votes > projected_formal_votes > registered_electors > volume model.
+  // Formal votes per booth. projected_formal_votes (if set) is used as-is. Otherwise the volume model sets booth shares,
+  // scaled to a seat total: total_formal_votes > registered_electors-derived > the volume model's own projection.
   "total_formal_votes": 52900,
-  // Fixed total formal votes V. Booth gets K*V where K ~ Dirichlet(historical shares * 100). Null = use projected/registered/volume model.
+  // Expected seat total formal votes (null = derive from registered_electors, else the volume model's projection).
+  "total_formal_votes_sd": 0.03,
+  // Log-sd of the seat total around total_formal_votes / the electors-derived total (0.03 = about +/-3%).
   "registered_electors": 60500,
-  // Enrolment; formal votes = electors * turnout * (1 - informal rate).
+  // Enrolment; total = electors * turnout * (1 - informal rate). Ignored when total_formal_votes is set.
   "expected_turnout_rate": 0.90,
   // Expected turnout fraction (0, 1].
   "informal_rate_fallback": 0.04,
@@ -145,9 +149,11 @@
 
   // One Nation handling. 'none' | 'brian' | 'entry'. 'brian'/'entry' add ONP themselves; do not put ONP in parties.
   "onp_mode": "entry",
-  // One Nation mode.
-  "onp_state_denominator": true,
-  // Keep ONP in statewide denominator.
+  // One Nation mode. 'entry' is prior-driven (no ONP history to fit): seat ONP = ratio x statewide ONP poll, spread over
+  // booths by onp_entry_weights, taken proportionally from each booth's other parties. Who loses ground to ONP statewide
+  // comes from the polls (non-ONP shares are renormalised), so it is not counted twice.
+  "onp_entry_weights": {"LNP": 0.50, "ALP": 0.35, "OTHER": 0.12, "GRN": 0.03},
+  // For 'entry': booth geography only. ONP is stronger in booths where sum_k weight_k * share_k is high.
   "brian_transfer": null,
   // For 'brian': {party: fraction} ONP takes. Null = uses brian_default.
   "brian_default": {"LNP": 0.20, "ALP": 0.05},

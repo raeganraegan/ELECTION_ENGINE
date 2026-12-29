@@ -9,11 +9,14 @@ holds every seat's tables keyed by seat name; app.js switches seats with the pic
 """
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+import geopandas as gpd
 
 import numpy as np
 import pandas as pd
@@ -84,7 +87,32 @@ def _booth_draws_percentiles(bd: pd.DataFrame) -> List[Dict[str, Any]]:
     return rows
 
 
-def seat_payload(y, cfg, res, raw: Optional[dict] = None) -> Dict[str, Any]:
+BOUNDARY_URL = (
+    "https://portal.spatial.nsw.gov.au/server/rest/services/"
+    "NSW_Administrative_Boundaries_Theme/FeatureServer/4/query"
+    "?where=1%3D1&outFields=*&f=geojson"
+)
+def fetch_electorate_boundary(district_name: str) -> Optional[dict]:
+    """Fetch NSW electoral boundaries from Spatial Portal, filter to one district,
+    save as GeoJSON under website/data/boundaries/<District>.geojson, return the GeoJSON dict."""
+    try:
+        nsw = gpd.read_file(BOUNDARY_URL)
+        east = nsw[nsw["districtname"].str.upper() == district_name.upper()]
+        if east.empty:
+            print(f"No boundary found for district '{district_name}'")
+            return None
+        boundary_dir = ROOT / "website" / "data" / "boundaries"
+        boundary_dir.mkdir(parents=True, exist_ok=True)
+        out_path = boundary_dir / f"{district_name}.geojson"
+        east.to_file(out_path, driver="GeoJSON")
+        return json.loads(east.to_json())
+    except Exception as e:
+        print(f"Boundary fetch failed for '{district_name}': {e}")
+        return None
+
+
+def seat_payload(y, cfg, res, raw: Optional[dict] = None, electorate_boundary: Optional[dict] = None,
+                 district_name: Optional[str] = None) -> Dict[str, Any]:
     """Build the JSON-serializable payload for one seat from in-memory ENKIOutput."""
     # cfg is a plain dict (ENKI serializes config to JSON in ENKIOutput.config)
     parties = list(cfg["parties"])
@@ -115,7 +143,8 @@ def seat_payload(y, cfg, res, raw: Optional[dict] = None) -> Dict[str, Any]:
             "election_date": cfg["election_date"],
             "prediction_date": pred_date,
             "version": (raw or {}).get("version"),
-            "electorate_name": (raw or {}).get("electorate_name"),
+            "electorate_name": (raw or {}).get("electorate_name") or district_name,
+            "electorate_boundary": electorate_boundary,
             "onp_mode": cfg["onp_mode"],
         },
         "seat_draws": clean_nan(res.draws_df.to_dict(orient="records")),
@@ -168,27 +197,7 @@ def seat_payload(y, cfg, res, raw: Optional[dict] = None) -> Dict[str, Any]:
     return payload
 
 
-def main() -> None:
-    raw = json.loads(_strip_comments(CONFIG.read_text(encoding="utf-8")))
-
-    # Remove non-ENKI keys before passing to ENKI(x)
-    x = {k: v for k, v in raw.items() if k not in ("version", "electorate_name")}
-    y = ENKI(x)
-
-    if y.forecast is None:
-        raise SystemExit("ENKI produced no forecast; nothing to stage.")
-
-    cfg = y.config
-    output_root = x.get("output_root") or "website/data"
-
-    # Write per-seat outputs to disk (multi-seat safe): website/data/<Seat>/<date>/ENKI/
-    write_all(y, output_root)
-
-    res = y.forecast
-    seats = {cfg["seat_name"]: seat_payload(y, cfg, res, raw)}
-
-    embedded: Dict[str, Any] = {"seats": seats}
-
+def render_html(seats: Dict[str, Any]) -> None:
     css = (ROOT / "website" / "style.css").read_text(encoding="utf-8")
     js = (ROOT / "website" / "app.js").read_text(encoding="utf-8")
 
@@ -200,12 +209,53 @@ def main() -> None:
     if n == 0:
         new_html = new_html.replace('<link rel="stylesheet" href="style.css">', '<style>' + css + '</style>')
     html = new_html
+    embedded = {"seats": seats}
     inline_block = "<script>" + js + "</script>\n<script id=\"enki-data\" type=\"application/json\">" + json.dumps(embedded, allow_nan=False) + "</script>"
     html = html.replace("</head>", inline_block + "\n</head>")
     HTML_OUT.write_text(html, encoding="utf-8")
 
-    print(f"Staged {len(seats)} seat(s) -> {DATA_OUT}")
-    print("Embedded multi-seat data into", HTML_OUT)
+
+def main() -> None:
+    raw = json.loads(_strip_comments(CONFIG.read_text(encoding="utf-8")))
+
+    # Remove non-ENKI keys before passing to ENKI(x)
+    x = {k: v for k, v in raw.items() if k not in ("version", "electorate_name")}
+
+    parser = argparse.ArgumentParser(description="Build the ENKI static website.")
+    parser.add_argument("--seat", metavar="SEAT", help="Run ENKI for this seat and regenerate its data. Omit to re-render index.html from existing embedded data.")
+    args = parser.parse_args()
+
+    if args.seat:
+        x["seat_name"] = args.seat
+        y = ENKI(x)
+
+        if y.forecast is None:
+            raise SystemExit("ENKI produced no forecast; nothing to stage.")
+
+        cfg = y.config
+        output_root = x.get("output_root") or "website/data"
+
+        # Electorate boundary: sample seat defaults to EAST HILLS
+        district_name = cfg["seat_name"] if cfg["seat_name"] != "sample" else "EAST HILLS"
+        electorate_boundary = fetch_electorate_boundary(district_name)
+
+        # Write per-seat outputs to disk (multi-seat safe): website/data/<Seat>/<date>/ENKI/
+        write_all(y, output_root)
+
+        res = y.forecast
+        seats = {cfg["seat_name"]: seat_payload(y, cfg, res, raw, electorate_boundary, district_name)}
+        print(f"Staged seat {cfg['seat_name']} -> {output_root}")
+    else:
+        html = HTML_OUT.read_text(encoding="utf-8")
+        m = re.search(r'<script id="enki-data" type="application/json">([\s\S]*?)</script>', html)
+        if not m:
+            raise SystemExit("No embedded data in index.html - run with --seat <seat> first.")
+        seats = json.loads(m.group(1)).get("seats", {})
+        if not seats:
+            raise SystemExit("No seats embedded in index.html - run with --seat <seat> first.")
+
+    render_html(seats)
+    print("Rendered", HTML_OUT)
 
 
 if __name__ == "__main__":

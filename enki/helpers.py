@@ -10,8 +10,7 @@ import json
 import logging
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-from xml.sax.saxutils import escape
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
