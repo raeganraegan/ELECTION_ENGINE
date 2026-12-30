@@ -282,7 +282,7 @@ function render() {
     renderMeta, renderKPIs, renderElectorateMap, renderSeatPlot,
     renderAttribution, renderAttributionGlossary, renderBoothPlot, renderBoothTable,
     renderBoothAttribution, renderBoothBacktest, renderOpvAttribution, renderOpvBacktest,
-    renderBoothVolume, renderBoothSwing, renderOPV, renderBacktest, renderReport, renderSituations,
+    renderBoothVolume, renderBoothSwing, renderOPV, renderBacktest, renderReport, renderFlows, renderSituations,
   ];
   for (const fn of steps) {
     try { fn(); } catch (e) { console.error("ENKI render step failed:", fn.name, e); }
@@ -1152,6 +1152,45 @@ function renderReport() {
     console.error("ENKI report render failed:", e);
   }
   box.innerHTML = html;
+}
+
+// Where each eliminated party's votes end up, for every finalist pairing.
+function renderFlows() {
+  const wrap = document.getElementById("flows-wrap");
+  if (!wrap) return;
+  const pairs = Object.entries(opvFlows);
+  wrap.style.display = pairs.length ? "block" : "none";
+  if (!pairs.length) return;
+
+  const cols = [...new Set(pairs.flatMap(([, d]) => [d.first, d.second])), "Exhausted"];
+  const rows = [], z = [];
+  for (const [pair, d] of pairs) {
+    const to = [d.first, d.second, "Exhausted"];
+    for (const source of [...d.eliminated].reverse()) {
+      const f = d.flows[source], total = f[0] + f[1] + f[2];
+      if (!total) continue;
+      rows.push(`${pair}: ${source}`);
+      z.push(cols.map(c => to.includes(c) ? 100 * f[to.indexOf(c)] / total : null));
+    }
+  }
+  const annotations = z.flatMap((row, i) => row.map((v, j) => v == null ? null : {
+    x: cols[j], y: rows[i], text: `${v.toFixed(0)}%`, showarrow: false,
+    font: { size: 12, color: v > 60 ? "#ffffff" : "#0b0b0b" },
+  }).filter(Boolean));
+
+  const el = document.getElementById("plot-flows");
+  el.style.height = `${110 + 30 * rows.length}px`;
+  Plotly.newPlot(el, [{
+    type: "heatmap", x: cols, y: rows, z, zmin: 0, zmax: 100, xgap: 2, ygap: 2, hoverongaps: false,
+    colorscale: [[0, "#cde2fb"], [1, "#0d366b"]], colorbar: { ticksuffix: "%" },
+    hovertemplate: "%{y} to %{x}: %{z:.1f}%<extra></extra>",
+  }], {
+    title: "Vote flows by finalist pairing",
+    annotations,
+    xaxis: { title: "Votes end up with" },
+    yaxis: { autorange: "reversed", automargin: true },
+    margin: { t: 40, b: 50, l: 150, r: 20 },
+  }, { responsive: true });
 }
 
 function renderSituations() {
