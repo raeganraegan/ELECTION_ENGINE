@@ -81,7 +81,14 @@ tr:hover { background: #f9fafb; }
 .opv-toggle-btn:hover { background: #e5e7eb; }
 .opv-toggle-btn.active { background: #161f32; border-color: #161f32; color: #fff; }
 
-#electorate-map { height: 320px; width: 100%; }
+.electorate-map { height: 400px; width: 100%; border: 1px solid #e5e7eb; border-radius: 6px; }
+.pie-pin { border-radius: 50%; border: 1px solid #fff; box-shadow: 0 0 3px #000; }
+.win-badge { position: absolute; top: 100%; left: 50%; transform: translate(-50%, 3px); font-size: 10px; font-weight: 700; line-height: 13px; padding: 0 3px; border-radius: 3px; white-space: nowrap; }
+.pin-name { position: absolute; bottom: 100%; left: 50%; transform: translate(-50%, -4px); font-size: 10px; font-weight: 700; line-height: 12px; text-align: center; white-space: nowrap; background: #fff; padding: 1px 4px; border-radius: 3px; }
+.win-scale { display: flex; border-radius: 4px; overflow: hidden; font-size: 11px; line-height: 14px; text-align: center; }
+.win-scale > div { padding: 4px 2px; min-width: 0; }
+#plot-opv-sankey { height: 480px; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 10px; }
 .leaflet-container { font-size: 12px; }
 
 .headline-grid {

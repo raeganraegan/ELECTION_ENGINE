@@ -150,15 +150,17 @@
   // One Nation handling. 'none' | 'brian' | 'entry'. 'brian'/'entry' add ONP themselves; do not put ONP in parties.
   "onp_mode": "entry",
   // One Nation mode. 'entry' is prior-driven (no ONP history to fit): seat ONP = ratio x statewide ONP poll, spread over
-  // booths by onp_entry_weights, taken proportionally from each booth's other parties. Who loses ground to ONP statewide
-  // comes from the polls (non-ONP shares are renormalised), so it is not counted twice.
+  // booths by onp_entry_weights. Who loses votes to it is set by onp_take_weights below.
   "onp_entry_weights": {"LNP": 0.50, "ALP": 0.35, "OTHER": 0.12, "GRN": 0.03},
   // For 'entry': booth geography only. ONP is stronger in booths where sum_k weight_k * share_k is high.
+  "onp_take_weights": {"ALP": 1.5},
+  // For 'entry': who loses votes to ONP. Unnamed parties are 1; 1.5 = loses 50% more per vote held than a party at 1.
+  // This is a judgement on top of the polls, which already show who is losing ground statewide. {} = proportional.
   "brian_transfer": null,
   // For 'brian': {party: fraction} ONP takes. Null = uses brian_default.
   "brian_default": {"LNP": 0.20, "ALP": 0.05},
   // Default ONP transfer for brian mode.
-  "onp_seat_ratio_median": 0.65,
+  "onp_seat_ratio_median": 0.75,
   // For 'entry': median seat ONP share / statewide ONP share.
   "onp_seat_ratio_sdlog": 0.5,
   // For 'entry': sdlog of seat/statewide ONP ratio.

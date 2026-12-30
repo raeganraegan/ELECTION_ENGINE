@@ -25,10 +25,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from enki import ENKI, write_all
-from enki.enki import _strip_comments
+from enki.enki import OPV_SEED_OFFSET, ModelConfig, _strip_comments, compute_opv, resolve_flows
+from enki.helpers import re_slug
+from situations import situations
 CONFIG = ROOT / "config.jsonc"
 DATA_OUT = ROOT / "website" / "data"
 HTML_OUT = ROOT / "website" / "index.html"
+POLLING_PLACES = ROOT / "data" / "NSW-2023-Pollingplaces.xlsx"
 
 DATA_FILES_LABELS = (
     "seat_draws", "attribution", "backtest_results", "booth_forecast",
@@ -143,7 +146,7 @@ def seat_payload(y, cfg, res, raw: Optional[dict] = None, electorate_boundary: O
             "election_date": cfg["election_date"],
             "prediction_date": pred_date,
             "version": (raw or {}).get("version"),
-            "electorate_name": (raw or {}).get("electorate_name") or district_name,
+            "electorate_name": district_name,
             "electorate_boundary": electorate_boundary,
             "onp_mode": cfg["onp_mode"],
         },
@@ -209,10 +212,87 @@ def render_html(seats: Dict[str, Any]) -> None:
     if n == 0:
         new_html = new_html.replace('<link rel="stylesheet" href="style.css">', '<style>' + css + '</style>')
     html = new_html
-    embedded = {"seats": seats}
+    # Postal, absent and similar rows have no coordinates.
+    places = pd.read_excel(POLLING_PLACES).dropna(subset=["latitude", "longitude"])
+    cols = ["pp_name", "premises", "address", "suburb", "district_name", "latitude", "longitude"]
+    embedded = {"seats": seats, "polling_places": clean_nan(places[cols].to_dict(orient="records"))}
     inline_block = "<script>" + js + "</script>\n<script id=\"enki-data\" type=\"application/json\">" + json.dumps(embedded, allow_nan=False) + "</script>"
     html = html.replace("</head>", inline_block + "\n</head>")
     HTML_OUT.write_text(html, encoding="utf-8")
+
+
+def booth_primary(output_root: str, seat_name: str, pred_date: str) -> List[Dict[str, Any]]:
+    """Mean primary share per booth and party, from the draws write_all saved."""
+    run_dir = ROOT / output_root / re_slug(seat_name) / pred_date / "ENKI"
+    files = sorted(run_dir.glob("live_*/booth_party_draws.npz"))
+    if not files:
+        return []
+    with np.load(files[-1]) as z:
+        means = z["booth_party_draws"].mean(axis=0)
+        return [{"booth": str(b), **{str(p): float(v) for p, v in zip(z["parties"], row)}}
+                for b, row in zip(z["booths"], means)]
+
+
+def load_run(output_root: str, seat_name: str, pred_date: str) -> Optional[tuple]:
+    """(cfg, volume draws, booth primary draws, parties, booths) as saved by write_all."""
+    run_dir = ROOT / output_root / re_slug(seat_name) / pred_date / "ENKI"
+    files = sorted(run_dir.glob("live_*/booth_party_draws.npz"))
+    if not files:
+        return None
+    cfg = ModelConfig(**json.loads((run_dir / "inputs_resolved.json").read_text(encoding="utf-8"))["config"])
+    with np.load(files[-1]) as z, np.load(files[-1].parent / "volume_draws.npz") as v:
+        return (cfg, v["V"], z["booth_party_draws"], [str(p) for p in z["parties"]], [str(b) for b in z["booths"]])
+
+
+def ridges(shares: np.ndarray, names: list, booths: list) -> Dict[str, Any]:
+    """Density curve, mean and p05/p95 of shares shaped (draws, booths, names)."""
+    top = float(np.ceil(np.nanpercentile(shares, 99.9, axis=0).max() / 10) * 10)
+    x = np.linspace(0, top, 241)
+    rows = []
+    for j, booth in enumerate(booths):
+        curves = {}
+        for k, name in enumerate(names):
+            d = shares[:, j, k]
+            d = d[np.isfinite(d)]  # a booth with no votes in a draw has no share
+            bw = max(float(d.std()) * (4 / (3 * len(d))) ** 0.2, 0.5)
+            y = np.exp(-0.5 * ((x[:, None] - d[None, :]) / bw) ** 2).sum(axis=1)
+            p05, p95 = np.percentile(d, [5, 95])
+            # Each curve is scaled to its own peak, as on the seat-wide plot.
+            curves[name] = {"y": np.round(y / y.max(), 3).tolist(), "mean": float(d.mean()),
+                            "p05": float(p05), "p95": float(p95)}
+        rows.append({"booth": booth, "curves": curves})
+    return {"x": np.round(x, 2).tolist(), "rows": rows}
+
+
+def booth_2cp_by_pair(run: tuple, seat_name: str, reported: list) -> tuple:
+    """Booth 2CP tables and curves for every finalist pairing, recounted from the saved draws of the run."""
+    cfg, V, P, parties, booths = run
+    o = compute_opv(V, P, parties, booths, cfg, resolve_flows(cfg), np.random.default_rng(cfg.seed + OPV_SEED_OFFSET))
+    # Flow tables or code may have changed since the run; never mix two different counts on one page.
+    key = next(k for k in reported[0] if k.endswith("_2cp_votes_mean"))
+    recounted = dict(zip(o.booth_2cp["booth"], o.booth_2cp.get(key, [])))
+    if not all(np.isclose(recounted.get(r["booth"], np.nan), r[key]) for r in reported):
+        print(f"Booth 2CP recount for '{seat_name}' does not match the run; other pairings left out.")
+        return {}, {}, {}
+    votes = np.stack(o.booth_votes, axis=2)
+    with np.errstate(invalid="ignore"):
+        shares = 100.0 * votes / votes.sum(axis=2, keepdims=True)
+    curves = {pair: ridges(shares[(o.seat_draws["pair"] == pair).to_numpy()], pair.split(" v ") + ["Exhausted"], booths)
+              for pair in o.booth_2cp_by_pair}
+    excluded = {p.upper() for p in cfg.opv_finalist_exclude}
+    flows = {}
+    for pair, moved in o.source_flows.items():
+        a, b = pair.split(" v ")
+        # Display order: catch-all buckets drop first, then the smallest party.
+        out = sorted((s for s in moved if s not in (a, b)), key=lambda s: (s not in excluded, sum(moved[s])))
+        flows[pair] = {"first": a, "second": b, "eliminated": out,
+                       "flows": {s: [float(v) for v in moved[s]] for s in moved}}
+    return {pair: clean_nan(t.to_dict(orient="records")) for pair, t in o.booth_2cp_by_pair.items()}, curves, flows
+
+
+def embedded_seats() -> Dict[str, Any]:
+    m = re.search(r'<script id="enki-data" type="application/json">([\s\S]*?)</script>', HTML_OUT.read_text(encoding="utf-8"))
+    return json.loads(m.group(1)).get("seats", {}) if m else {}
 
 
 def main() -> None:
@@ -236,23 +316,37 @@ def main() -> None:
         output_root = x.get("output_root") or "website/data"
 
         # Electorate boundary: sample seat defaults to EAST HILLS
-        district_name = cfg["seat_name"] if cfg["seat_name"] != "sample" else "EAST HILLS"
+        district_name = raw.get("electorate_name") or (cfg["seat_name"] if cfg["seat_name"] != "sample" else "EAST HILLS")
         electorate_boundary = fetch_electorate_boundary(district_name)
 
         # Write per-seat outputs to disk (multi-seat safe): website/data/<Seat>/<date>/ENKI/
         write_all(y, output_root)
 
         res = y.forecast
-        seats = {cfg["seat_name"]: seat_payload(y, cfg, res, raw, electorate_boundary, district_name)}
+        seats = embedded_seats()
+        seats[cfg["seat_name"]] = seat_payload(y, cfg, res, raw, electorate_boundary, district_name)
         print(f"Staged seat {cfg['seat_name']} -> {output_root}")
     else:
-        html = HTML_OUT.read_text(encoding="utf-8")
-        m = re.search(r'<script id="enki-data" type="application/json">([\s\S]*?)</script>', html)
-        if not m:
-            raise SystemExit("No embedded data in index.html - run with --seat <seat> first.")
-        seats = json.loads(m.group(1)).get("seats", {})
+        seats = embedded_seats()
         if not seats:
             raise SystemExit("No seats embedded in index.html - run with --seat <seat> first.")
+
+    for seat in seats.values():
+        m = seat["manifest"]
+        rows = booth_primary(raw.get("output_root") or "website/data", m["seat_name"], m["prediction_date"])
+        if rows:
+            seat["booth_primary"] = rows
+        reported = seat.get("opv_booth_2cp")
+        run = load_run(raw.get("output_root") or "website/data", m["seat_name"], m["prediction_date"])
+        if run:
+            seat["booth_ridges"] = ridges(run[2], run[3], run[4])
+        pairs, curves, flows = booth_2cp_by_pair(run, m["seat_name"], reported) if run and reported else ({}, {}, {})
+        if pairs:
+            seat["opv_booth_2cp_by_pair"] = pairs
+            seat["opv_booth_ridges"] = curves
+            seat["opv_flows_by_pair"] = flows
+            # Only when the recount matches the run; scenarios build on that same count.
+            seat["situations"] = clean_nan(situations(*run))
 
     render_html(seats)
     print("Rendered", HTML_OUT)

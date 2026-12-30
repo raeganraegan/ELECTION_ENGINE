@@ -1,5 +1,5 @@
 const PARTY_COLORS = { ALP: "#E13940", LNP: "#0047AB", LIB: "#0047AB", NAT: "#0066CC",
-                       GRN: "#104C34", ONP: "#FF8C00", OTHER: "#708090" };
+                       GRN: "#104C34", ONP: "#FF8C00", OTHER: "#708090", Exhausted: "#7A7A75" };
 
 let manifest, seatDraws, attribution, backtestResults, boothForecast, boothDrawsPct, boothDraws;
 let boothAttribution, opvAttribution, backtestBooth, volumeDraws;
@@ -7,6 +7,15 @@ let opvBooth, opvSeat, opvPairs, opvWins, opvAffinities;
 let opvSelectedPair = null;
 let currentSeat = null;
 let history, actuals, params, seatSummary, seatPrimarySummary;
+let electorateMaps = [];
+let boothPrimary = [];
+let opvBoothByPair = {};
+let boothRidges = null;
+let opvBoothRidges = {};
+let opvFlows = {};
+let situations = null;
+let sa1Boundaries = null;
+let pollingPlaces = [];
 
 function num(v) { if (v == null) return null; const n = Number(v); return Number.isFinite(n) ? n : null; }
 
@@ -18,6 +27,7 @@ function load(seatKey) {
   }
   const embedded = JSON.parse(tag.textContent);
   const seats = embedded.seats || {};
+  pollingPlaces = embedded.polling_places || [];
   const seatNames = Object.keys(seats);
   if (!seatNames.length) {
     document.getElementById("kpi-note").textContent = "No seat data embedded - rebuild with build_site.py.";
@@ -39,6 +49,13 @@ function load(seatKey) {
   backtestBooth = data.backtest_booth_results || [];
   volumeDraws = data.volume_draws || [];
   opvBooth = data.opv_booth_2cp || [];
+  boothPrimary = data.booth_primary || [];
+  opvBoothByPair = data.opv_booth_2cp_by_pair || {};
+  boothRidges = data.booth_ridges || null;
+  opvBoothRidges = data.opv_booth_ridges || {};
+  opvFlows = data.opv_flows_by_pair || {};
+  situations = data.situations || null;
+  sa1Boundaries = data.sa1_boundaries || null;
   opvSeat = data.opv_seat_2cp_draws || [];
   opvPairs = data.opv_finalist_pair_probs || [];
   opvWins = data.opv_win_probs || [];
@@ -59,19 +76,23 @@ function load(seatKey) {
   coerce(actuals);
   coerce(params);
 
-  setupSeatPicker(seatNames, seatKey);
-  document.title = `ENKI - ${manifest.seat_name || "Seat"}`;
+  setupSeatPicker(seats, seatKey);
+  document.title = `ENKI - ${seatLabel(seatKey, manifest)}`;
   render();
 }
 
-function setupSeatPicker(seatNames, selected) {
+function seatLabel(key, m) {
+  return key === "sample" && m && m.electorate_name ? `${m.electorate_name} (sample data)` : key;
+}
+
+function setupSeatPicker(seats, selected) {
   const sel = document.getElementById("seat-picker");
   if (!sel) return;
   sel.innerHTML = "";
-  seatNames.forEach(name => {
+  Object.keys(seats).forEach(name => {
     const o = document.createElement("option");
     o.value = name;
-    o.textContent = name;
+    o.textContent = seatLabel(name, seats[name].manifest);
     if (name === selected) o.selected = true;
     sel.appendChild(o);
   });
@@ -79,21 +100,6 @@ function setupSeatPicker(seatNames, selected) {
     currentSeat = sel.value;
     load(sel.value);
   };
-  const dateEl = document.getElementById("date-picker");
-  if (dateEl) {
-    dateEl.innerHTML = "";
-    const dates = [];
-    if (manifest.prediction_date) dates.push(manifest.prediction_date);
-    (history || []).forEach(r => { if (r.date && !dates.includes(r.date)) dates.push(r.date); });
-    dates.forEach(d => {
-      const o = document.createElement("option");
-      o.value = d;
-      o.textContent = d;
-      if (d === manifest.prediction_date) o.selected = true;
-      dateEl.appendChild(o);
-    });
-    dateEl.onchange = () => { /* date filter applied on next rebuild */ };
-  }
 }
 
 function coerce(rows) {
@@ -109,57 +115,163 @@ function coerce(rows) {
 
 function colorFor(party) { return PARTY_COLORS[party] || "#6b7280"; }
 
+// [lowest win probability, label, background, text], highest first.
+function winBands(party, opponent) {
+  return [[0.9, `Safe ${party}`, "#7f1d1d", "#fff"], [0.75, `Likely ${party}`, "#dc2626", "#fff"],
+    [0.25, "Toss-up", "#facc15", "#111827"], [0, `Likely ${opponent}`, "#1e3a8a", "#fff"]];
+}
+
+// Share of ALL draws in which the party wins the booth; pairings without the party count as losses.
+function boothWinProb(booth) {
+  const col = `${manifest.party}_booth_win_prob`;
+  const tables = Object.values(opvBoothByPair);
+  if (!tables.length) return null;
+  let wins = 0, draws = 0;
+  for (const rows of tables) {
+    const row = rows.find(r => r.booth === booth);
+    if (!row) continue;
+    draws += num(row.draws_in_pair) || 0;
+    wins += (num(row[col]) || 0) * (num(row.draws_in_pair) || 0);
+  }
+  return draws ? wins / draws : null;
+}
+
+function renderWinScale() {
+  const el = document.getElementById("win-scale");
+  if (!el) return;
+  const opponent = Object.keys(opvBooth[0] || {}).filter(k => k.endsWith("_2cp_share_mean")).map(k => k.split("_")[0]).find(p => p !== manifest.party);
+  el.hidden = !Object.keys(opvBoothByPair).length;
+  // Bands run highest first; the bar reads left to right from 0%.
+  const bands = winBands(manifest.party, opponent || "opponent").reverse();
+  el.innerHTML = `<div class="note" style="margin-bottom:4px">Ring and badge colour: chance ${escapeHtml(manifest.party)} wins the booth</div><div class="win-scale">` +
+    bands.map(([min, label, color, text], i) => {
+      const next = i + 1 < bands.length ? bands[i + 1][0] : 1;
+      const lo = Math.round(100 * min), hi = Math.round(100 * next);
+      const range = next === 1 ? `${lo}% or more` : `${lo}-${hi - 1}%`;
+      return `<div style="flex:${hi - lo};background:${color};color:${text}"><b>${escapeHtml(label)}</b><br>${range}</div>`;
+    }).join("") + "</div>";
+}
+
 function renderElectorateMap() {
   const wrap = document.getElementById("electorate-map-wrap");
   const nameEl = document.getElementById("electorate-name");
-  const mapDiv = document.getElementById("electorate-map");
-  if (!wrap || !mapDiv) return;
+  if (!wrap) return;
 
   const boundary = manifest.electorate_boundary;
   const electorate = manifest.electorate_name || "Seat";
   nameEl.textContent = electorate;
 
+  // Leaflet refuses to initialise a container twice (seat switching).
+  electorateMaps.forEach(m => m.remove());
+  electorateMaps = [];
+
   if (!boundary || !boundary.features || boundary.features.length === 0) {
     wrap.style.display = "none";
     return;
   }
+  wrap.style.display = "";
 
-  mapDiv.style.position = mapDiv.style.position || 'relative';
-  mapDiv.style.height = '320px';
-  mapDiv.style.width = '100%';
+  const places = pollingPlaces.filter(pp => pp.district_name.toUpperCase() === electorate.toUpperCase());
+  drawElectorateMap("electorate-map", boundary, places, boothPrimary,
+    Object.keys(boothPrimary[0] || {}).filter(k => k !== "booth"), (row, party) => num(row[party]));
 
-  const lats = [], lons = [];
-  boundary.features.forEach(f => {
-    const geom = f.geometry;
-    function walk(coords) {
-      if (Array.isArray(coords[0]) && typeof coords[0][0] === 'number') {
-        coords.forEach(c => { lons.push(c[0]); lats.push(c[1]); });
-      } else {
-        coords.forEach(walk);
-      }
-    }
-    walk(geom.coordinates);
+  renderWinScale();
+
+  // Booth 2CP exists for one finalist pairing; its columns name the two parties.
+  const finalists = Object.keys(opvBooth[0] || {}).filter(k => k.endsWith("_2cp_share_mean")).map(k => k.split("_")[0]);
+  // Shares of all formal votes, so the exhausted slice shows.
+  drawElectorateMap("electorate-map-2cp", boundary, places, opvBooth, finalists.length ? [...finalists, "Exhausted"] : [], (row, party) => {
+    const votes = num(row[party === "Exhausted" ? "exhausted_votes_mean" : `${party}_2cp_votes_mean`]);
+    const formal = num(row.expected_formal_votes);
+    return votes != null && formal > 0 ? 100 * votes / formal : null;
   });
-  const latMin = Math.min(...lats), latMax = Math.max(...lats);
-  const lonMin = Math.min(...lons), lonMax = Math.max(...lons);
+
+  // The SA1 row stays hidden until a build has fetched the boundaries.
+  const sa1Row = document.getElementById("sa1-row");
+  if (sa1Row) sa1Row.hidden = !sa1Boundaries;
+  for (const id of sa1Boundaries ? ["sa1-map", "sa1-map-2cp"] : []) {
+    drawElectorateMap(id, boundary, [], [], [], null, `${sa1Boundaries.features.length} SA1 areas. Vote breakdown not calculated yet.`, true);
+  }
+}
+
+function drawElectorateMap(id, boundary, places, rows, parties, share, emptyText = "No booth projections for this map.", sa1Map = false) {
+  const mapDiv = document.getElementById(id);
+  const key = document.getElementById(`${id}-key`);
+  if (!mapDiv) return;
+  if (key) key.innerHTML = parties.length
+    ? parties.map(p => `<span class="swatch" style="background:${colorFor(p)}"></span>${escapeHtml(p)}`).join("")
+    : emptyText;
+  const finalist = Object.keys(opvBooth[0] || {}).filter(k => k.endsWith("_2cp_share_mean")).map(k => k.split("_")[0]).find(p => p !== manifest.party);
+  const bands = winBands(manifest.party, finalist || "opponent");
 
   try {
-    const map = L.map('electorate-map', { zoomControl: true, scrollWheelZoom: false });
+    const map = L.map(id, { zoomControl: true, scrollWheelZoom: false });
+    electorateMaps.push(map);
     L.tileLayer('https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png?key=cb1_5wvx_1_4b82cc1d9f3dd63f80595ca0', {
       attribution: '(c) CartoDB, (c) OpenStreetMap contributors',
       maxZoom: 18,
     }).addTo(map);
 
+    if (sa1Map && sa1Boundaries) {
+      L.geoJSON(sa1Boundaries, {
+        attribution: 'SA1 boundaries (c) ABS, CC BY 4.0',
+        // Transparent fill keeps each SA1 hoverable.
+        style: { color: '#4b5563', weight: 0.8, fillOpacity: 0 },
+        onEachFeature: (feature, layer) => {
+          const code = Object.entries(feature.properties || {}).find(([k]) => /^sa1_code/i.test(k));
+          if (code) layer.bindTooltip(`SA1 ${escapeHtml(code[1])}`);
+        },
+      }).addTo(map);
+    }
+
     const geoJson = L.geoJSON(boundary, {
-      style: { color: '#161f32', weight: 2, fillColor: '#dc2626', fillOpacity: 0.25 },
+      style: sa1Map
+        ? { color: '#161f32', weight: 2.5, fill: false }
+        : { color: '#161f32', weight: 2, fillColor: '#dc2626', fillOpacity: 0.1 },
     }).addTo(map);
 
-    map.fitBounds(geoJson.getBounds().pad(0.15));
-    map.setZoom(map.getZoom() + 1);
-    map.invalidateSize();
+    const bounds = geoJson.getBounds();
+    // Booths with no location (pre-poll, declarations) sit west of the bottom-left corner.
+    const area = geoJson.getBounds();
+    const height = area.getNorth() - area.getSouth(), width = area.getEast() - area.getWest();
+    const offMap = places.length ? boothForecast.filter(r => !places.some(pp => pp.pp_name === r.booth)).map((r, i) => ({
+      pp_name: r.booth, offMap: true,
+      latitude: area.getSouth() + height * (0.1 + 0.3 * i), longitude: area.getWest() - width * 0.18,
+    })) : [];
+    // Pie area is proportional to the booth's expected formal votes.
+    const votesFor = name => num((boothForecast.find(r => r.booth === name) || {}).formal_weight);
+    const maxVotes = Math.max(1, ...places.map(pp => votesFor(pp.pp_name) || 0));
+    [...places, ...offMap].forEach(pp => {
+      bounds.extend([pp.latitude, pp.longitude]);
+      const votes = votesFor(pp.pp_name);
+      // Off-map pies are not to scale: pre-poll would dwarf every booth.
+      const size = pp.offMap ? 64 : Math.round(Math.max(10, 44 * Math.sqrt((votes || 0) / maxVotes)));
+      const row = rows.find(r => r.booth === pp.pp_name) || {};
+      const shares = parties.map(p => [p, share(row, p)]).filter(([, v]) => v != null);
+      let at = 0;
+      const stops = shares.map(([p, v]) => `${colorFor(p)} ${at}% ${at += v}%`);
+      const fill = stops.length ? `conic-gradient(${stops.join(",")})` : "#9ca3af";
+      const lines = [pp.premises, [pp.address, pp.suburb].filter(Boolean).join(", "),
+        votes != null ? `Expected formal votes: ${Math.round(votes).toLocaleString()}` : null,
+        ...(shares.length ? shares.map(([p, v]) => `${p} ${v.toFixed(1)}%${votes != null ? ` (${Math.round(votes * v / 100).toLocaleString()} votes)` : ""}`) : ["No projection"])];
+      const win = boothWinProb(pp.pp_name);
+      let ring = "", badge = "";
+      if (win != null) {
+        const [, label, color, text] = bands.find(([min]) => Math.round(100 * win) / 100 >= min);
+        const pct = win > 0.99 ? ">99%" : `${Math.round(100 * win)}%`;
+        ring = `;box-shadow:0 0 0 3px ${color}`;
+        badge = `<span class="win-badge" style="background:${color};color:${text}">${pct}</span>`;
+        lines.push(`${manifest.party} wins this booth: ${pct} (${label})`);
+      }
+      const icon = L.divIcon({ className: "", iconSize: [size, size], html: `${pp.offMap ? `<span class="pin-name">${escapeHtml(pp.pp_name)}<br>${votes != null ? Math.round(votes).toLocaleString() : "-"} votes, not to scale</span>` : ""}<div class="pie-pin" style="width:${size}px;height:${size}px;background:${fill}${ring}"></div>${badge}` });
+      // Small pies sit on top so a big neighbour cannot hide them.
+      L.marker([pp.latitude, pp.longitude], { icon, title: pp.pp_name, zIndexOffset: -size * 1000 })
+        .bindPopup(`<b>${escapeHtml(pp.pp_name)}</b><br>${lines.filter(Boolean).map(escapeHtml).join("<br>")}`)
+        .addTo(map);
+    });
+
+    map.fitBounds(bounds.pad(0.05));
     setTimeout(() => map.invalidateSize(), 100);
-    setTimeout(() => map.invalidateSize(), 500);
-    setTimeout(() => map.invalidateSize(), 1000);
   } catch (e) {
     mapDiv.innerHTML = `<p class="note" style="padding:10px">Map failed to load: ${escapeHtml(e.message)}</p>`;
   }
@@ -170,7 +282,7 @@ function render() {
     renderMeta, renderKPIs, renderElectorateMap, renderSeatPlot,
     renderAttribution, renderAttributionGlossary, renderBoothPlot, renderBoothTable,
     renderBoothAttribution, renderBoothBacktest, renderOpvAttribution, renderOpvBacktest,
-    renderBoothVolume, renderBoothSwing, renderOPV, renderBacktest, renderReport,
+    renderBoothVolume, renderBoothSwing, renderOPV, renderBacktest, renderReport, renderSituations,
   ];
   for (const fn of steps) {
     try { fn(); } catch (e) { console.error("ENKI render step failed:", fn.name, e); }
@@ -297,11 +409,16 @@ function renderMeta() {
   const el = document.getElementById("meta");
   if (!el) return;
   const d = manifest.prediction_date ? new Date(manifest.prediction_date).toDateString() : "";
-  el.textContent = `${manifest.seat_name || "Seat"} - ${manifest.party || "?"} primary - Election ${manifest.election_date || ""} - Predicted ${d}`;
+  el.textContent = `${seatLabel(currentSeat, manifest)} - ${manifest.party || "?"} primary - Election ${manifest.election_date || ""} - Predicted ${d}`;
   const sp = document.getElementById("seat-party");
   if (sp) sp.textContent = manifest.party || "?";
   const v = document.getElementById("brand-version");
   if (v) v.textContent = manifest.version ? manifest.version : "";
+}
+
+function getParam(key) {
+  const r = (params || []).find(x => String(x.key) === key);
+  return num(r ? r.value : null);
 }
 
 function renderKPIs() {
@@ -313,17 +430,24 @@ function renderKPIs() {
   const win = opvWins ? opvWins.find(r => String(r[Object.keys(r)[0]]) === p) : null;
   const winProb = win ? num(win.probability) : null;
 
+  // 2CP band is for one opponent only: the party's most likely finalist pairing.
+  const pair = (opvPairs || []).filter(r => String(r.pair).split(" v ").includes(p))
+    .sort((a, b) => b.probability - a.probability)[0];
+  const opponent = pair ? pair.pair.split(" v ").find(x => x !== p) : null;
+  const tcp = pair ? opvSeat.filter(r => r.pair === pair.pair).map(r => num(r[`${p}_2CP_pct`])).filter(v => v != null) : [];
+  const tcpBand = tcp.length ? `${percentile(tcp, 5).toFixed(1)}-${percentile(tcp, 95).toFixed(1)}%` : "n/a";
+
   const grid = document.getElementById("kpi-grid");
   if (!grid) return;
   grid.innerHTML = `
-    <div class="kpi"><div class="v">${Number.isFinite(p50) ? p50.toFixed(1) : "-"}%</div><div class="l">Median seat share</div></div>
-    <div class="kpi"><div class="v">${Number.isFinite(p05) && Number.isFinite(p95) ? p05.toFixed(1) + "-" + p95.toFixed(1) : "-"}%</div><div class="l">90% band (all layers)</div></div>
-    <div class="kpi"><div class="v">${winProb != null ? (100 * winProb).toFixed(1) + "%" : "n/a"}</div><div class="l">P(win seat)</div></div>
-    <div class="kpi"><div class="v">${manifest.onp_mode || "-"}</div><div class="l">ONP mode</div></div>
+    <div class="kpi"><div class="v">${Number.isFinite(p50) ? p50.toFixed(1) : "-"}%</div><div class="l">${escapeHtml(p)} median primary vote</div></div>
+    <div class="kpi"><div class="v">${Number.isFinite(p05) && Number.isFinite(p95) ? p05.toFixed(1) + "-" + p95.toFixed(1) : "-"}%</div><div class="l">${escapeHtml(p)} primary 90% band</div></div>
+    <div class="kpi"><div class="v">${tcpBand}</div><div class="l">${escapeHtml(p)} 2CP 90% band${opponent ? " v " + escapeHtml(opponent) : ""}</div></div>
+    <div class="kpi"><div class="v">${winProb != null ? (100 * winProb).toFixed(1) + "%" : "n/a"}</div><div class="l">${escapeHtml(p)} wins seat</div></div>
   `;
   const note = document.getElementById("kpi-note");
   if (note) note.textContent =
-    `Based on ${vals.length.toLocaleString()} posterior draws. Bands computed per uncertainty layer (poll, params, tide, booth, volumes).`;
+    `Based on ${vals.length.toLocaleString()} posterior draws.`;
 }
 
 function percentile(a, q) { a = [...a].sort((x, y) => x - y); if (!a.length) return NaN; const i = (q / 100) * (a.length - 1); const lo = Math.floor(i), hi = Math.ceil(i); return a[lo] + (a[hi] - a[lo]) * (i - lo); }
@@ -343,7 +467,6 @@ function renderSeatPlot() {
   const traces = [];
   const shapes = [];
   const ann = [];
-  let stats = {};
 
   for (const party of parties) {
     const vals = (seatDraws || []).map(r => num(r[party])).filter(v => v != null);
@@ -351,7 +474,6 @@ function renderSeatPlot() {
     const p05 = percentile(vals, 5);
     const p50 = percentile(vals, 50);
     const p95 = percentile(vals, 95);
-    stats[party] = { p05, p50, p95 };
     const isTarget = party === p;
     const y = kde(vals, xs);
     const maxY = Math.max(...y);
@@ -380,12 +502,6 @@ function renderSeatPlot() {
     margin: { t: 40, b: 50, l: 50, r: 60 },
     legend: { orientation: "h", y: -0.2 },
   }, { responsive: true });
-
-  const note = document.getElementById("kpi-note");
-  if (note && stats[p]) {
-    const s = stats[p];
-    note.textContent = `All parties shown. Target ${p}: p05 ${s.p05.toFixed(1)}% / p50 ${s.p50.toFixed(1)}% / p95 ${s.p95.toFixed(1)}%. Bands computed per uncertainty layer (poll, params, tide, booth, volumes).`;
-  }
 }
 
 function renderAttribution() {
@@ -404,7 +520,7 @@ function renderAttribution() {
       <td>${escapeHtml(r.scenario)}</td>
       <td class="num">${Number.isFinite(w) ? w.toFixed(1) : "-"}</td>
       <td class="num">${Number.isFinite(cutP) ? cutP.toFixed(2) : "-"}</td>
-      <td class="num">${Number.isFinite(cutC) ? (100 * cutC).toFixed(0) : "-"}%</td>
+      <td class="num">${Number.isFinite(cutC) ? cutC.toFixed(0) : "-"}%</td>
     </tr>`;
   }
 
@@ -426,6 +542,7 @@ function renderAttributionGlossary() {
     { term: "tide", def: "Seat-level swing step - the AR(1) / random-walk evolution of the seat's tide from last election to next." },
     { term: "booth", def: "Booth-level election noise - booth-to-booth variation not explained by statewide swing." },
     { term: "volumes", def: "Turnout / formal-vote volume uncertainty - uncertainty in how many votes each booth will cast." },
+    { term: "onp", def: "One Nation entry - how far the seat's ONP share may sit from the statewide ONP poll." },
   ];
   const html = `<p class="note"><b>Uncertainty layers (primary vote seat share only):</b> ${glossary.map(g => `<b>${g.term}</b> - ${g.def}`).join(" ")}</p>`;
   const el = document.getElementById("attrib-glossary");
@@ -436,11 +553,9 @@ function escapeHtml(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "
 
 function renderBacktest() {
   const wrap = document.getElementById("backtest-table-wrap");
-  if (!backtestResults || backtestResults.length === 0) {
-    return;
-  }
-  const rows = backtestResults.filter(r => r.type === "primary" && r.seat_actual != null);
+  const rows = (backtestResults || []).filter(r => r.type === "primary" && r.seat_actual != null);
   if (rows.length === 0) {
+    wrap.innerHTML = "<p class='note'>No backtest data available.</p>";
     return;
   }
   let body = "";
@@ -536,8 +651,10 @@ function renderBoothVolume() {
     return { traces, yAxisRange, tickVals, tickText: group, n, xMax: xMaxLocal };
   }
 
-  const normMax = normBooths.length ? Math.max(...normBooths.flatMap(b => draws.map(r => num(r[b])).filter(v => v != null && v > 0))) * 0.95 : 5000;
-  const highMax = highBooths.length ? Math.max(...highBooths.flatMap(b => draws.map(r => num(r[b])).filter(v => v != null && v > 0))) * 0.95 : 5000;
+  // reduce, not Math.max(...all): spreading every draw overflows the call stack.
+  const maxDraw = group => group.reduce((m, b) => draws.reduce((m2, r) => Math.max(m2, num(r[b]) || 0), m), 0);
+  const normMax = normBooths.length ? maxDraw(normBooths) * 0.95 : 5000;
+  const highMax = highBooths.length ? maxDraw(highBooths) * 0.95 : 5000;
 
   const highRes = buildTraces(highBooths, highMax);
   const normRes = buildTraces(normBooths, normMax);
@@ -712,82 +829,67 @@ function renderOpvAttribution() {
   `;
 }
 
-function renderBoothPlot() {
-  const p = manifest.party;
-  const draws = boothDraws || [];
-  const pct = boothDrawsPct || [];
-  if (!draws.length || !pct.length) return;
+function fade(hex, alpha) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${alpha})`;
+}
 
-  const boothNames = Object.keys(draws[0] || {}).filter(c => c !== "__proto__");
-  const means = {};
-  pct.forEach(r => { means[r.booth] = num(r.mean); });
+function drawRidges(el, data, lead, title, xTitle) {
+  Plotly.purge(el);
+  el.innerHTML = "";
+  if (!data) {
+    el.style.height = "auto";
+    el.innerHTML = "<p class='note'>No booth distributions for this seat.</p>";
+    return;
+  }
 
-  const sorted = [...boothNames].sort((a, b) => (means[b] || 0) - (means[a] || 0));
-  const n = sorted.length;
-
-  const el = document.getElementById("plot-booth");
-  el.style.height = Math.max(300, n * 30) + "px";
-
-  const xMin = 0, xMax = 70;
-  const xs = Array.from({ length: 200 }, (_, i) => xMin + (xMax - xMin) * i / 199);
-
-  const spacing = 1.8;
+  const { x } = data;
+  // Plotly draws upwards from the bottom, so ascending order puts the best booth on top.
+  const rows = [...data.rows].sort((a, b) => a.curves[lead].mean - b.curves[lead].mean);
+  const spacing = 1.25;
   const traces = [];
-  const yAxisRange = [-0.5, n * spacing + 0.5];
 
-  sorted.forEach((booth, i) => {
-    const vals = draws.map(r => num(r[booth])).filter(v => v != null);
-    if (!vals.length) return;
-    const y = kde(vals, xs);
-    const maxY = Math.max(...y);
-    const scaled = y.map(v => v / maxY * 1.0);
-    const baseline = i * spacing;
-
-    const xPoly = [...xs, ...xs.slice().reverse()];
-    const yPoly = [...scaled.map(v => baseline + v), ...xs.map(() => baseline)];
-
-    const t = i / Math.max(n - 1, 1);
-    const color = viridis(t);
-
+  // Upper rows go first so each row is drawn in front of the one above it.
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const base = i * spacing;
+    traces.push({ x: [x[0], x[x.length - 1]], y: [base, base], type: "scatter", mode: "lines",
+      line: { color: "#9ca3af", width: 1 }, showlegend: false, hoverinfo: "skip" });
+    for (const [party, c] of Object.entries(rows[i].curves)) {
+      traces.push({
+        x: [...x, ...x.slice().reverse()], y: [...c.y.map(v => base + v), ...x.map(() => base)],
+        type: "scatter", mode: "lines", name: party, legendgroup: party, showlegend: i === rows.length - 1,
+        line: { color: colorFor(party), width: party === lead ? 2 : 1 },
+        fill: "toself", fillcolor: fade(colorFor(party), 0.35), hoverinfo: "skip",
+      });
+    }
+    const entries = Object.entries(rows[i].curves);
     traces.push({
-      x: xPoly, y: yPoly, type: "scatter", mode: "lines", name: booth,
-      line: { color: color, width: 1 },
-      fill: "toself", fillcolor: color,
-      showlegend: false,
-      hoverinfo: "skip",
+      x: entries.map(([, c]) => c.mean), y: entries.map(() => base), type: "scatter", mode: "markers",
+      marker: { color: entries.map(([p]) => colorFor(p)), size: 8, line: { color: "#fff", width: 1 } },
+      hovertext: entries.map(([p, c]) => `${rows[i].booth}<br>${p} mean ${c.mean.toFixed(1)}% (p05-p95 ${c.p05.toFixed(1)}-${c.p95.toFixed(1)}%)`),
+      hoverinfo: "text", showlegend: false,
     });
+  }
 
-    traces.push({
-      x: [xMin, xMax], y: [baseline, baseline], type: "scatter", mode: "lines",
-      line: { color: "black", width: 1 }, showlegend: false, hoverinfo: "skip",
-    });
-
-    const m = means[booth] || 0;
-    traces.push({
-      x: [m], y: [baseline + 0.5], type: "scatter", mode: "markers",
-      marker: { color: "white", size: 5, line: { color: "black", width: 1 } },
-      showlegend: false, hoverinfo: "skip",
-    });
-  });
-
-  Plotly.newPlot("plot-booth", traces, {
-    title: `ENKI Monte Carlo ${p} Vote Share Distribution (model draws)`,
-    xaxis: { title: `Forecasted ${p} Primary Vote Share (%)`, range: [xMin, xMax], tickvals: [10, 20, 30, 40, 50, 60] },
+  el.style.height = Math.max(400, rows.length * 75 + 130) + "px";
+  Plotly.newPlot(el.id, traces, {
+    title,
+    xaxis: { title: xTitle, range: [x[0], x[x.length - 1]], side: "bottom" },
     yaxis: {
-      title: "Booth",
-      range: yAxisRange,
-      tickmode: "array",
-      tickvals: sorted.map((_, i) => i * spacing + 0.5),
-      ticktext: sorted,
-      tickfont: { size: 10 },
-      zeroline: false,
-      automargin: true,
+      range: [-0.25, rows.length * spacing + 0.1], tickmode: "array",
+      tickvals: rows.map((_, i) => i * spacing + 0.4), ticktext: rows.map(r => r.booth),
+      tickfont: { size: 11 }, zeroline: false, showgrid: false, automargin: true,
     },
-    margin: { t: 60, b: 60, l: 160, r: 40 },
-    showlegend: false,
-    hovermode: false,
+    margin: { t: 80, b: 50, l: 160, r: 30 },
+    legend: { orientation: "h", x: 0, y: 1, yanchor: "bottom" },
+    hovermode: "closest",
     autosize: true,
   }, { responsive: true });
+}
+
+function renderBoothPlot() {
+  const el = document.getElementById("plot-booth");
+  if (el) drawRidges(el, boothRidges, manifest.party, "Booth primary vote distributions - all parties", "Primary vote share (%)");
 }
 
 function kde(vals, xs, bw) {
@@ -828,7 +930,8 @@ function renderBoothTable() {
   const p = manifest.party;
   const df = [...(boothForecast || [])].sort((a, b) => num(b.mean) - num(a.mean));
   const cols = ["booth", "p05", "mean", "p95", "last_share", "formal_weight"];
-  let html = "<table><thead><tr>" + cols.map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
+  const labels = ["Booth", `${p} low (p05)`, `${p} mean`, `${p} high (p95)`, `${p} last election`, "Expected formal votes"];
+  let html = "<table><thead><tr>" + labels.map(c => `<th>${escapeHtml(c)}</th>`).join("") + "</tr></thead><tbody>";
   html += df.map(r => `<tr>` + cols.map(c => `<td>${formatCell(c, r[c])}</td>`).join("") + "</tr>").join("");
   html += "</tbody></table>";
   const wrap = document.getElementById("booth-table-wrap");
@@ -893,8 +996,8 @@ function renderOPV() {
   const p50 = percentile(vals, 50);
   const p05 = percentile(vals, 5);
   const p95 = percentile(vals, 95);
-  const win = opvWins ? (opvWins.find(r => String(Object.values(r)[0]) === a) || {}) : {};
-  const winProb = num(win.probability);
+  const pairDraws = opvSeat.filter(r => r.pair === pairLabel);
+  const winProb = pairDraws.length ? pairDraws.filter(r => r.winner === a).length / pairDraws.length : null;
 
   const hist = { x: vals, type: "histogram", name: "Draws", opacity: 0.6, marker: { color: colorFor(a) }, nbinsx: 30, histnorm: "probability density" };
   const shapes = [
@@ -905,7 +1008,7 @@ function renderOPV() {
     shapes.push({ type: "line", x0: p50, x1: p50, y0: 0, y1: 1, yref: "paper", line: { color: colorFor(a), width: 2 } });
     ann.push({ x: p50, y: 1, yref: "paper", xanchor: "center", text: `${a} p50 ${p50.toFixed(1)}%`, showarrow: false, font: { size: 10, color: colorFor(a) } });
   }
-  if (winProb != null) ann.push({ x: 1, y: 1, yref: "paper", xanchor: "right", text: `P(${a} wins): ${(100 * winProb).toFixed(1)}%`, showarrow: false, font: { size: 10 } });
+  if (winProb != null) ann.push({ x: 1, y: 1, yref: "paper", xanchor: "right", text: `${a} wins ${(100 * winProb).toFixed(1)}% of this pairing`, showarrow: false, font: { size: 10 } });
 
   Plotly.newPlot("plot-opv-seat", [hist], {
     title: `OPV seat outcome - ${pairLabel}`,
@@ -928,47 +1031,84 @@ function renderOPV() {
     showlegend: false,
   }, { responsive: true });
 
+  renderSankey(pairLabel);
+
   const boothWrap = document.getElementById("plot-opv-booth");
-  if (!opvBooth || !boothWrap) return;
+  if (!boothWrap) return;
 
-  const aCol = `${a}_2cp_share_mean`;
-  const bCol = `${b}_2cp_share_mean`;
-  const hasA = opvBooth.length > 0 && opvBooth[0][aCol] != null;
-  const hasB = opvBooth.length > 0 && opvBooth[0][bCol] != null;
+  const lead = a === target || b !== target ? a : b;
+  drawRidges(boothWrap, opvBoothRidges[pairLabel], lead,
+    `Booth 2CP distributions - ${pairLabel} (${pairDraws.length.toLocaleString()} draws)`, "Share of formal votes (%)");
+}
 
-  if (!hasA && !hasB) {
-    boothWrap.innerHTML = `<p class="note">Booth-level 2CP data not available for ${a} or ${b}.</p>`;
-    return;
-  }
+// Seat-wide votes from first preferences to the final two, one eliminated party per column.
+function renderSankey(pairLabel) {
+  const el = document.getElementById("plot-opv-sankey");
+  const note = document.getElementById("opv-sankey-note");
+  if (!el) return;
+  const d = opvFlows[pairLabel];
+  el.style.display = d ? "block" : "none";
+  if (note) note.textContent = "";
+  if (!d) return;
 
-  const df = opvBooth.sort((a2, b2) => {
-    const va = num(a2[aCol]) || 0;
-    const vb = num(b2[aCol]) || 0;
-    return vb - va;
-  }).slice(0, 15);
+  const { first: a, second: b, eliminated, flows } = d;
+  const total = Object.values(flows).reduce((s, f) => s + f[0] + f[1] + f[2], 0);
+  const share = v => 100 * v / total;
+  const tone = name => colorFor(name);
+  const nodes = { label: [], color: [], x: [], y: [] };
+  const links = { source: [], target: [], value: [], color: [] };
+  const link = (source, target, value, color) => {
+    links.source.push(source); links.target.push(target); links.value.push(value); links.color.push(fade(color, 0.45));
+  };
 
-  const traces = [];
-  if (hasA) {
-    traces.push({
-      x: df.map(r => r.booth), y: df.map(r => num(r[aCol])), type: "bar", name: `${a} 2CP`, marker: { color: colorFor(a) },
+  const held = { [a]: share(flows[a][0]), [b]: share(flows[b][1]), Exhausted: 0 };
+  eliminated.forEach(p => { held[p] = share(flows[p][0] + flows[p][1] + flows[p][2]); });
+  let previous = {};
+  for (let stage = 0; stage <= eliminated.length; stage++) {
+    const gone = stage ? eliminated[stage - 1] : null;
+    if (gone) {
+      held[a] += share(flows[gone][0]);
+      held[b] += share(flows[gone][1]);
+      held.Exhausted += share(flows[gone][2]);
+    }
+    const names = [a, b, ...eliminated.slice(stage), ...(stage ? ["Exhausted"] : [])];
+    const current = {};
+    let above = 0;
+    names.forEach(name => {
+      current[name] = nodes.label.length;
+      nodes.label.push(`${name} ${held[name].toFixed(1)}%`);
+      nodes.color.push(tone(name));
+      nodes.x.push(0.001 + 0.998 * stage / eliminated.length);
+      nodes.y.push(Math.min(0.999, Math.max(0.001, (above + held[name] / 2) / 112)));
+      above += held[name] + 12 / names.length;
     });
+    if (gone) {
+      Object.keys(previous).filter(n => n !== gone).forEach(n => {
+        // What the party already held carries across; new transfers are drawn separately.
+        const added = n === a ? share(flows[gone][0]) : n === b ? share(flows[gone][1]) : n === "Exhausted" ? share(flows[gone][2]) : 0;
+        link(previous[n], current[n], held[n] - added, tone(n));
+      });
+      [[a, 0], [b, 1], ["Exhausted", 2]].forEach(([n, i]) => link(previous[gone], current[n], share(flows[gone][i]), tone(n)));
+    }
+    previous = current;
   }
-  if (hasB) {
-    traces.push({
-      x: df.map(r => r.booth), y: df.map(r => num(r[bCol])), type: "bar", name: `${b} 2CP`, marker: { color: colorFor(b) },
-    });
-  }
-  traces.push({
-    x: df.map(r => r.booth), y: df.map(r => num(r.exhausted_share_of_total_mean)), type: "bar", name: "Exhausted", marker: { color: "#708090" },
-  });
 
-  Plotly.newPlot("plot-opv-booth", traces, {
-    title: `Top booths by 2CP share - ${pairLabel}`,
-    xaxis: { title: "Booth", tickangle: -45 },
-    yaxis: { title: "Share of formal votes (%)", range: [0, 100] },
-    barmode: "stack",
-    margin: { t: 40, b: 100, l: 50, r: 40 },
+  Plotly.newPlot("plot-opv-sankey", [{
+    type: "sankey", arrangement: "snap", valueformat: ".1f", valuesuffix: "% of formal",
+    node: { ...nodes, pad: 14, thickness: 14 }, link: links,
+  }], {
+    title: `Where votes go - ${pairLabel}`,
+    annotations: ["First preferences", ...eliminated.map(p => `${p} out`)].map((text, i) => ({
+      text, x: i / eliminated.length, y: 1.02, xref: "paper", yref: "paper", showarrow: false, yanchor: "bottom",
+      xanchor: i === 0 ? "left" : i === eliminated.length ? "right" : "center", font: { size: 11 },
+    })),
+    margin: { t: 70, b: 20, l: 10, r: 10 },
   }, { responsive: true });
+
+  const tcp = 100 * held[a] / (held[a] + held[b]);
+  if (note) note.textContent =
+    `Seat-wide averages for this pairing: ${a} ${tcp.toFixed(1)}% to ${b} ${(100 - tcp).toFixed(1)}% two-candidate-preferred. ` +
+    "Each eliminated party's votes go straight to where they finally end up; hops through other parties are not shown, and the elimination order is illustrative.";
 }
 
 function block(title, body) {
@@ -988,10 +1128,9 @@ function renderReport() {
     const winProb = num(winRow ? winRow.probability : 0);
     const pairRow = opvPairs ? opvPairs.find(r => { const k = Object.values(r)[0]; return k === pair || k === `${B} v ${A}`; }) : null;
     const pairProb = num(pairRow ? pairRow.probability : 0);
-    const getParam = (key) => { const r = params ? params.find(x => String(x.key) === key) : null; return num(r ? r.value : null); };
-    const rhat = getParam("rhat_max") ?? 0;
-    const ess = getParam("ess_bulk_min") ?? 0;
-    const div = getParam("divergences") ?? 0;
+    const rhat = getParam("rhat_max");
+    const ess = getParam("ess_bulk_min");
+    const div = getParam("divergences");
 
     const winPct = Number.isFinite(winProb) ? (100 * winProb).toFixed(1) : "-";
     const kpi = `
@@ -999,6 +1138,7 @@ function renderReport() {
       <div class="kpi"><div class="v">${winPct}%</div><div class="l">${escapeHtml(target)} win probability</div></div>
       <div class="kpi"><div class="v">${Number.isFinite(pairProb) ? (100 * pairProb).toFixed(0) : "-"}%</div><div class="l">Report pairing ${escapeHtml(String(pair))}</div></div>
       <div class="kpi"><div class="v">${Number.isFinite(rhat) ? rhat.toFixed(3) : "-"}</div><div class="l">Max R-hat</div></div>
+      <div class="kpi"><div class="v">${Number.isFinite(ess) ? ess.toFixed(0) : "-"}</div><div class="l">Min effective sample size</div></div>
       <div class="kpi"><div class="v">${Number.isFinite(div) ? div.toFixed(0) : "-"}</div><div class="l">Divergences</div></div>
     </div>`;
 
@@ -1006,56 +1146,71 @@ function renderReport() {
       ? `<p class="note" style="text-align:center;font-size:1.25rem;font-weight:700;color:#161f32;margin:8px 0;">${escapeHtml(target)} chance of winning: <span class="ok">${winPct}%</span></p>`
       : `<p class="note" style="text-align:center;font-size:1.25rem;font-weight:700;color:#161f32;margin:8px 0;">${escapeHtml(target)} chance of winning: <span class="bad">n/a</span></p>`;
 
-    let precinct = `<table>
-      <thead><tr><th>Venue</th><th>Projected votes</th><th>${escapeHtml(target)} 2CP</th><th>90% range</th><th>Exhaustion</th><th>P(win venue)</th></tr></thead>
-      <tbody>`;
-    const top = opvBooth ? [...opvBooth].sort((a2, b2) => num(b2.expected_formal_votes) - num(a2.expected_formal_votes)).slice(0, 12) : [];
-    for (const r of top) {
-      const s = num(r && r[`${target}_2cp_share_mean`]);
-      const lo = num(r && r[`${target}_2cp_p05`]);
-      const hi = num(r && r[`${target}_2cp_p95`]);
-      const exh = num(r && r.exhausted_share_of_total_mean);
-      const pw = num(r && r[`${target}_booth_win_prob`]);
-      precinct += `<tr>
-        <td>${escapeHtml(String(r && r.booth))}</td>
-        <td>${Number.isFinite(num(r && r.expected_formal_votes)) ? num(r.expected_formal_votes).toFixed(0) : "-"}</td>
-        <td>${Number.isFinite(s) ? s.toFixed(1) : "-"}</td>
-        <td>${Number.isFinite(lo) && Number.isFinite(hi) ? lo.toFixed(0) + "-" + hi.toFixed(0) : "-"}%</td>
-        <td>${Number.isFinite(exh) ? exh.toFixed(1) : "-"}%</td>
-        <td>${Number.isFinite(pw) ? (100 * pw).toFixed(0) : "-"}</td>
-      </tr>`;
-    }
-    precinct += "</tbody></table>";
-
-    let attr = `<table>
-      <thead><tr><th>Scenario</th><th>Band width (pts)</th><th>Band cut vs all-layers</th></tr></thead>
-      <tbody>`;
-    for (const r of attribution || []) {
-      if (r.scenario === "all layers off (point forecast)") continue;
-      const w = num(r.width_90);
-      const cut = num(r.width_cut_pct);
-      attr += `<tr><td>${escapeHtml(r.scenario)}</td><td>${Number.isFinite(w) ? w.toFixed(1) : "-"}</td><td>${Number.isFinite(cut) ? (100 * cut).toFixed(0) : "-"}%</td></tr>`;
-    }
-    attr += "</tbody></table>";
-
-    let aff = `<table>
-      <thead><tr><th>Source</th><th>Candidate</th><th>Log affinity</th><th>SD</th><th>Basis</th></tr></thead>
-      <tbody>`;
-    for (const r of (opvAffinities || []).slice(0, 10)) {
-      aff += `<tr><td>${escapeHtml(r.source)}</td><td>${escapeHtml(r.candidate)}</td><td>${Number.isFinite(num(r.log_affinity)) ? num(r.log_affinity).toFixed(2) : "-"}</td><td>${Number.isFinite(num(r.sd)) ? num(r.sd).toFixed(2) : "-"}</td><td>${escapeHtml(r.basis)}</td></tr>`;
-    }
-    aff += "</tbody></table><p class='note'>Seat-wide flows; rows without a flow table use the prior.</p>";
-
-    html =
-      block("Result", winCallout + kpi) +
-      block("Precinct matrix (top 12 by projected votes)", precinct) +
-      block("Uncertainty attribution", attr) +
-      block("Preference affinities", aff);
+    html = block("Result", winCallout + kpi);
   } catch (e) {
     html = `<p class="note bad">Report failed to render: ${escapeHtml(String(e))}</p>`;
     console.error("ENKI report render failed:", e);
   }
   box.innerHTML = html;
+}
+
+function renderSituations() {
+  const wrap = document.getElementById("situations-wrap");
+  if (!wrap) return;
+  wrap.style.display = situations ? "block" : "none";
+  if (!situations) return;
+  const s = situations, base = s.base;
+  const pct = v => `${(100 * v).toFixed(0)}%`;
+  const range = l => Math.max(...l.cases.map(c => c.win)) - Math.min(...l.cases.map(c => c.win));
+  const worst = l => l.cases.reduce((a, c) => c.win < a.win ? c : a);
+  const best = l => l.cases.reduce((a, c) => c.win > a.win ? c : a);
+  const levers = [...s.levers].sort((a, b) => range(b) - range(a));
+  const threats = [...levers.map(worst), ...s.combined].filter(c => c.win < base.win).sort((a, b) => a.win - b.win);
+
+  const tipping = s.tipping.map(t => t.points == null
+    ? `<li>Moving even ${s.breakeven_max} pts from ${escapeHtml(t.from)} to ${escapeHtml(t.to)} does not change the favourite.</li>`
+    : `<li><b>${t.points.toFixed(1)} pts</b> moving from ${escapeHtml(t.from)} to ${escapeHtml(t.to)} makes it a coin flip.</li>`).join("");
+  document.getElementById("situations-text").innerHTML =
+    `<p>Today: <b>${escapeHtml(s.party)} wins ${pct(base.win)}</b> of draws, and ${base.exhausted.toFixed(0)}% of formal votes exhaust.</p>` +
+    `<p>Of ${s.booth_total} booths: <b>${base.likely} likely ${escapeHtml(s.party)}</b>, <b>${base.tossup} toss-up</b>, <b>${base.against} likely ${escapeHtml(s.opponent)}</b>.</p>` +
+    (levers.length ? `<p>Moves the result most: <b>${escapeHtml(levers[0].label)}</b> (${pct(worst(levers[0]).win)} to ${pct(best(levers[0]).win)}).</p>` : "") +
+    (tipping ? `<p style="margin-bottom:0">${base.win >= 0.5 ? `Where ${escapeHtml(s.party)} stops being favourite` : `What would make ${escapeHtml(s.party)} favourite`}:</p><ul>${tipping}</ul>` : "");
+
+  const side = (name, color, pick) => ({
+    type: "bar", orientation: "h", name, marker: { color }, base: levers.map(() => 100 * base.win),
+    y: levers.map(l => l.label), x: levers.map(l => 100 * (pick(l).win - base.win)),
+    hovertext: levers.map(l => `${pick(l).what}: ${pct(pick(l).win)}`), hoverinfo: "text",
+  });
+  Plotly.newPlot("plot-levers", [side("Hurts", "#b91c1c", worst), side("Helps", "#15803d", best)], {
+    title: `What moves ${s.party}'s win chance`,
+    barmode: "overlay",
+    xaxis: { title: `${s.party} win chance (%)` },
+    yaxis: { autorange: "reversed", automargin: true },
+    shapes: [{ type: "line", x0: 100 * base.win, x1: 100 * base.win, y0: 0, y1: 1, yref: "paper", line: { color: "black", width: 1.5 } }],
+    margin: { t: 40, b: 50, l: 200, r: 30 },
+    legend: { orientation: "h", y: -0.2 },
+  }, { responsive: true });
+
+  const rows = threats.map(c => `<tr><td>${escapeHtml(c.what)}</td><td>${pct(c.win)}</td><td>${(100 * (c.win - base.win)).toFixed(0)} pts</td><td>${c.tcp == null ? "-" : c.tcp.toFixed(1) + "%"}</td><td>${c.likely} / ${c.tossup} / ${c.against}</td></tr>`).join("");
+  document.getElementById("situations-threats").innerHTML =
+    `<h4 style="margin:12px 0 6px 0">What lowers ${escapeHtml(s.party)}'s chances, worst first</h4>
+     <table><thead><tr><th>Situation</th><th>Win chance</th><th>Change</th><th>Median 2CP v ${escapeHtml(s.opponent)}</th><th>Booths: likely ${escapeHtml(s.party)} / toss-up / likely ${escapeHtml(s.opponent)}</th></tr></thead><tbody>${rows}</tbody></table>`;
+
+  Plotly.newPlot("plot-exhaustion", Object.entries(s.sweep.lines).map(([name, wins]) => ({
+    type: "scatter", mode: "lines+markers", name,
+    x: s.sweep.rates.map(r => 100 * r), y: wins.map(w => 100 * w),
+    line: { color: PARTY_COLORS[name] || "#111827", dash: PARTY_COLORS[name] ? "solid" : "dash" },
+  })), {
+    title: `${s.party} win chance by assumed exhaustion rate`,
+    xaxis: { title: "Share of that party's voters who exhaust (%)", range: [0, 100] },
+    yaxis: { title: `${s.party} win chance (%)` },
+    margin: { t: 40, b: 50, l: 60, r: 20 },
+    legend: { orientation: "h", y: -0.25 },
+  }, { responsive: true });
+
+  const assumed = Object.entries(s.sweep.assumed).map(([k, v]) => `${k} ${pct(v)}`).join(", ");
+  document.getElementById("situations-note").textContent =
+    `Currently assumed exhaustion: ${assumed}.${s.sweep.no_table.length ? ` No flow table for ${s.sweep.no_table.join(", ")}: those rates are model guesses.` : ""} Each situation recounts the same draws with that one change, moving every booth by the same amount. These are what-ifs, not forecasts, and the chart ranges are judgement calls.`;
 }
 
 function renderHistory() {

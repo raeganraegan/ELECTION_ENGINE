@@ -166,6 +166,7 @@ class ModelConfig:
     opv_affinity_sd: float
     opv_entrants: Sequence[str]
     opv_proxies: Optional[Dict[str, Dict[str, float]]]
+    onp_take_weights: Optional[Dict[str, float]] = None  # last, with a default, so older saved configs still load
 
 
 @dataclass
@@ -270,6 +271,9 @@ def validate(cfg: ModelConfig, run: RunOptions) -> List[str]:
         w = cfg.onp_entry_weights or {}
         if any(float(v) < 0.0 for v in w.values()) or not any(float(w.get(q, 0.0)) > 0.0 for q in P):
             err.append(f"onp_entry_weights must be >= 0 with at least one positive weight on a modelled party {P}.")
+        take = cfg.onp_take_weights or {}
+        if any(float(v) < 0.0 for v in take.values()) or not any(float(take.get(q, 1.0)) > 0.0 for q in P):
+            err.append(f"onp_take_weights must be >= 0 with at least one positive weight among {P}.")
     if float(cfg.total_formal_votes_sd) < 0.0:
         err.append("total_formal_votes_sd must be >= 0.")
     if not 0.0 <= float(cfg.onp_max_seat_share) <= 1.0:
@@ -821,9 +825,9 @@ def apply_onp(p: np.ndarray, onp_state_pct: Optional[np.ndarray], V: np.ndarray,
 
     'brian': ONP takes a fixed fraction of each party's vote.
     'entry': ONP gets a seat share s = ratio x statewide ONP (ratio ~ LogNormal(median, sdlog)). It is spread over
-    booths in proportion to the donor pool sum_k w_k p_bk (volume-weighted, so the seat total is exactly s) and taken
-    PROPORTIONALLY from each booth's other parties. Which parties lose ground to ONP statewide is already in the polls
-    (non-ONP shares are renormalised), so the weights only shape the booth geography and never take votes twice.
+    booths in proportion to the donor pool sum_k w_k p_bk (volume-weighted, so the seat total is exactly s). Each booth's
+    other parties give up votes in proportion to take_k x p_bk (onp_take_weights; unnamed parties are 1). With all 1 the
+    loss is proportional, leaving who loses ground statewide to the polls; other values are a judgement on top of them.
     There is no history for ONP at this scale, so this step is prior-driven, not fitted.
     """
     parties = list(cfg.parties)
@@ -844,7 +848,12 @@ def apply_onp(p: np.ndarray, onp_state_pct: Optional[np.ndarray], V: np.ndarray,
     g = (p * w).sum(axis=2)
     g = g / np.maximum((V * g).sum(axis=1, keepdims=True) / np.maximum(V.sum(axis=1, keepdims=True), 1e-9), 1e-9)
     onp_b = np.clip(s[:, None] * g, 0.0, 0.95)[:, :, None]
-    return OnpResult(np.concatenate([p * (1.0 - onp_b), onp_b], axis=2), "entry", parties + ["ONP"], np.zeros(0), s)
+    take = np.array([float((cfg.onp_take_weights or {}).get(q, 1.0)) for q in parties])
+    loss = p * take
+    left = np.maximum(p - onp_b * loss / np.maximum(loss.sum(axis=2, keepdims=True), 1e-9), 0.0)
+    # Rescale so each booth still sums to 1 if a party ran out of votes to give.
+    left *= (1.0 - onp_b) / np.maximum(left.sum(axis=2, keepdims=True), 1e-9)
+    return OnpResult(np.concatenate([left, onp_b], axis=2), "entry", parties + ["ONP"], np.zeros(0), s)
 
 
 # ----------------------------------------------------------------------------- opv (Step 8)
@@ -864,6 +873,9 @@ class OpvResult:
     affinities: pd.DataFrame
     flow_conc: Optional[float] = None
     warnings: List[str] = field(default_factory=list)
+    booth_2cp_by_pair: Dict[str, pd.DataFrame] = field(default_factory=dict)
+    booth_votes: Optional[tuple] = None  # (first, second, exhausted) votes per draw and booth
+    source_flows: Dict[str, Dict[str, tuple]] = field(default_factory=dict)  # pair -> source -> mean (first, second, exhausted)
 
 
 def _load_default_pref_flows() -> Dict[str, Any]:
@@ -1085,11 +1097,14 @@ def compute_opv(V: np.ndarray, P: np.ndarray, parties: Sequence[str], booths: Se
     pair_ids = ia * K + ib
 
     VA, VB, VE = (np.zeros((D, B)) for _ in range(3))
+    source_flows: Dict[str, Dict[str, tuple]] = {}
     for pid in np.unique(pair_ids):
         i, j = divmod(int(pid), K)
         idx = np.flatnonzero(pair_ids == pid)
         ctx = model.tables.get((i, j), {})
         va, vb, ve = votes[idx, :, i].copy(), votes[idx, :, j].copy(), np.zeros((len(idx), B))
+        moved = {names[i]: (va.sum() / len(idx), 0.0, 0.0), names[j]: (0.0, vb.sum() / len(idx), 0.0)}
+        source_flows[f"{names[i]} v {names[j]}"] = moved
         for k in range(K):
             if k in (i, j):
                 continue
@@ -1099,6 +1114,7 @@ def compute_opv(V: np.ndarray, P: np.ndarray, parties: Sequence[str], booths: Se
             ve += vk * r[:, 0:1]
             va += vk * r[:, 1:2]
             vb += vk * r[:, 2:3]
+            moved[names[k]] = tuple((vk * r[:, q:q + 1]).sum() / len(idx) for q in (1, 2, 0))
         VA[idx], VB[idx], VE[idx] = va, vb, ve
 
     sa, sb, se = VA.sum(axis=1), VB.sum(axis=1), VE.sum(axis=1)
@@ -1118,32 +1134,38 @@ def compute_opv(V: np.ndarray, P: np.ndarray, parties: Sequence[str], booths: Se
     pair_probs = pd.Series(pair_label).value_counts(normalize=True).rename("probability")
     win_probs = pd.Series({names[e]: float((winner == names[e]).mean()) for e in el}, name="probability")
 
+    def booth_table(pid: int) -> Tuple[str, str, pd.DataFrame]:
+        i, j = divmod(pid, K)
+        pref = cfg.party.upper()
+        if names[j] == pref:
+            A, Bq = j, i
+        elif names[i] == pref:
+            A, Bq = i, j
+        else:
+            A, Bq = (i, j) if primary[:, i].mean() >= primary[:, j].mean() else (j, i)
+        m = pair_ids == pid
+        va, vb = ((VA, VB) if A == i else (VB, VA))[0][m], ((VA, VB) if A == i else (VB, VA))[1][m]
+        ve, vt = VE[m], V[m]
+        den = va + vb
+        with np.errstate(invalid="ignore", divide="ignore"):
+            share = np.where(den > 0, 100.0 * va / den, np.nan)
+        pa, pb = names[A], names[Bq]
+        booth = pd.DataFrame({
+            "booth": list(booths), "expected_formal_votes": vt.mean(axis=0),
+            f"{pa}_2cp_votes_mean": va.mean(axis=0), f"{pb}_2cp_votes_mean": vb.mean(axis=0), "exhausted_votes_mean": ve.mean(axis=0),
+            f"{pa}_primary_votes_mean": votes[m][:, :, A].mean(axis=0), f"{pb}_primary_votes_mean": votes[m][:, :, Bq].mean(axis=0),
+            f"{pa}_2cp_share_mean": np.nanmean(share, axis=0), f"{pa}_2cp_p05": np.nanpercentile(share, 5, axis=0),
+            f"{pa}_2cp_p95": np.nanpercentile(share, 95, axis=0), f"{pb}_2cp_share_mean": 100.0 - np.nanmean(share, axis=0),
+            f"{pa}_booth_win_prob": np.nanmean(np.where(np.isnan(share), np.nan, share > 50.0), axis=0),
+            "exhausted_share_of_total_mean": (100.0 * ve / np.maximum(vt, 1.0)).mean(axis=0),
+            "draws_in_pair": int(m.sum())})
+        return pa, pb, booth
+
     ids, cnt = np.unique(pair_ids, return_counts=True)
     pid = int(ids[np.argmax(cnt)])
-    i, j = divmod(pid, K)
-    pref = cfg.party.upper()
-    if names[j] == pref:
-        A, Bq = j, i
-    elif names[i] == pref:
-        A, Bq = i, j
-    else:
-        A, Bq = (i, j) if primary[:, i].mean() >= primary[:, j].mean() else (j, i)
-    m = pair_ids == pid
-    va, vb = ((VA, VB) if A == i else (VB, VA))[0][m], ((VA, VB) if A == i else (VB, VA))[1][m]
-    ve, vt = VE[m], V[m]
-    den = va + vb
-    with np.errstate(invalid="ignore", divide="ignore"):
-        share = np.where(den > 0, 100.0 * va / den, np.nan)
-    pa, pb = names[A], names[Bq]
-    booth = pd.DataFrame({
-        "booth": list(booths), "expected_formal_votes": vt.mean(axis=0),
-        f"{pa}_2cp_votes_mean": va.mean(axis=0), f"{pb}_2cp_votes_mean": vb.mean(axis=0), "exhausted_votes_mean": ve.mean(axis=0),
-        f"{pa}_primary_votes_mean": votes[m][:, :, A].mean(axis=0), f"{pb}_primary_votes_mean": votes[m][:, :, Bq].mean(axis=0),
-        f"{pa}_2cp_share_mean": np.nanmean(share, axis=0), f"{pa}_2cp_p05": np.nanpercentile(share, 5, axis=0),
-        f"{pa}_2cp_p95": np.nanpercentile(share, 95, axis=0), f"{pb}_2cp_share_mean": 100.0 - np.nanmean(share, axis=0),
-        f"{pa}_booth_win_prob": np.nanmean(np.where(np.isnan(share), np.nan, share > 50.0), axis=0),
-        "exhausted_share_of_total_mean": (100.0 * ve / np.maximum(vt, 1.0)).mean(axis=0),
-        "draws_in_pair": int(m.sum())})
+    tables = {int(p): booth_table(int(p)) for p in ids}
+    pa, pb, booth = tables[pid]
+    booth_2cp_by_pair = {f"{names[p // K]} v {names[p % K]}": t[2] for p, t in tables.items()}
 
     aff = pd.DataFrame([{"source": names[k], "candidate": names[c], "log_affinity": model.mu[k, c], "sd": model.sd[k, c],
                          "odds_vs_exhaust": float(np.exp(model.mu[k, c])), "basis": model.basis[k, c]}
@@ -1161,7 +1183,8 @@ def compute_opv(V: np.ndarray, P: np.ndarray, parties: Sequence[str], booths: Se
                  f"(sd {cfg.opv_affinity_sd:g} log-odds), e.g. {ex}{' ...' if len(filled) > 6 else ''}. See opv/affinities.csv.")
     return OpvResult(eligible=[names[e] for e in el], report_pair=(pa, pb), report_pair_prob=rp, pair_probs=pair_probs, win_probs=win_probs,
                      seat_draws=seat_draws, booth_2cp=booth, booth_primary_mean=pd.DataFrame(P.mean(axis=0), columns=names, index=list(booths)),
-                     affinities=aff, flow_conc=cfg.opv_flow_conc, warnings=w)
+                     affinities=aff, flow_conc=cfg.opv_flow_conc, warnings=w,
+                     booth_2cp_by_pair=booth_2cp_by_pair, booth_votes=(VA, VB, VE), source_flows=source_flows)
 
 
 def opv_trace(o: OpvResult) -> Dict[str, np.ndarray]:
