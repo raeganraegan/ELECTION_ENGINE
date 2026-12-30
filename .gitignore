@@ -15,10 +15,10 @@
 !/showcase
 !/showcase/*
 !config.jsonc
-!/website/*
-!/website/
+!/docs/*
+!/docs/
 
 
 #3 double down and remove
 enki/**/__pycache__/
-website/**/data/
+docs/**/data/

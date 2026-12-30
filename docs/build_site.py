@@ -1,10 +1,10 @@
 """build_site.py -- run ENKI from config.jsonc and build the static website.
 
-Run:  python website/build_site.py
-Then: open website/index.html  (double-click works, no server needed)
+Run:  python docs/build_site.py
+Then: open docs/index.html  (double-click works, no server needed)
 
-enki writes per-seat outputs to website/data/<Seat>/<date>/ENKI/ (multi-seat safe).
-This script rebuilds website/index.html so its embedded <script id="enki-data"> tag
+enki writes per-seat outputs to docs/data/<Seat>/<date>/ENKI/ (multi-seat safe).
+This script rebuilds docs/index.html so its embedded <script id="enki-data"> tag
 holds every seat's tables keyed by seat name; app.js switches seats with the picker.
 """
 from __future__ import annotations
@@ -29,8 +29,8 @@ from enki.enki import OPV_SEED_OFFSET, ModelConfig, _strip_comments, compute_opv
 from enki.helpers import re_slug
 from situations import situations
 CONFIG = ROOT / "config.jsonc"
-DATA_OUT = ROOT / "website" / "data"
-HTML_OUT = ROOT / "website" / "index.html"
+DATA_OUT = ROOT / "docs" / "data"
+HTML_OUT = ROOT / "docs" / "index.html"
 POLLING_PLACES = ROOT / "data" / "NSW-2023-Pollingplaces.xlsx"
 
 DATA_FILES_LABELS = (
@@ -97,14 +97,14 @@ BOUNDARY_URL = (
 )
 def fetch_electorate_boundary(district_name: str) -> Optional[dict]:
     """Fetch NSW electoral boundaries from Spatial Portal, filter to one district,
-    save as GeoJSON under website/data/boundaries/<District>.geojson, return the GeoJSON dict."""
+    save as GeoJSON under docs/data/boundaries/<District>.geojson, return the GeoJSON dict."""
     try:
         nsw = gpd.read_file(BOUNDARY_URL)
         east = nsw[nsw["districtname"].str.upper() == district_name.upper()]
         if east.empty:
             print(f"No boundary found for district '{district_name}'")
             return None
-        boundary_dir = ROOT / "website" / "data" / "boundaries"
+        boundary_dir = ROOT / "docs" / "data" / "boundaries"
         boundary_dir.mkdir(parents=True, exist_ok=True)
         out_path = boundary_dir / f"{district_name}.geojson"
         east.to_file(out_path, driver="GeoJSON")
@@ -201,8 +201,8 @@ def seat_payload(y, cfg, res, raw: Optional[dict] = None, electorate_boundary: O
 
 
 def render_html(seats: Dict[str, Any]) -> None:
-    css = (ROOT / "website" / "style.css").read_text(encoding="utf-8")
-    js = (ROOT / "website" / "app.js").read_text(encoding="utf-8")
+    css = (ROOT / "docs" / "style.css").read_text(encoding="utf-8")
+    js = (ROOT / "docs" / "app.js").read_text(encoding="utf-8")
 
     html = HTML_OUT.read_text(encoding="utf-8")
     html = re.sub(r'<script(?![\s]+src=)[\s\S]*?</script>\n?', '', html)
@@ -313,13 +313,13 @@ def main() -> None:
             raise SystemExit("ENKI produced no forecast; nothing to stage.")
 
         cfg = y.config
-        output_root = x.get("output_root") or "website/data"
+        output_root = x.get("output_root") or "docs/data"
 
         # Electorate boundary: sample seat defaults to EAST HILLS
         district_name = raw.get("electorate_name") or (cfg["seat_name"] if cfg["seat_name"] != "sample" else "EAST HILLS")
         electorate_boundary = fetch_electorate_boundary(district_name)
 
-        # Write per-seat outputs to disk (multi-seat safe): website/data/<Seat>/<date>/ENKI/
+        # Write per-seat outputs to disk (multi-seat safe): docs/data/<Seat>/<date>/ENKI/
         write_all(y, output_root)
 
         res = y.forecast
@@ -333,11 +333,11 @@ def main() -> None:
 
     for seat in seats.values():
         m = seat["manifest"]
-        rows = booth_primary(raw.get("output_root") or "website/data", m["seat_name"], m["prediction_date"])
+        rows = booth_primary(raw.get("output_root") or "docs/data", m["seat_name"], m["prediction_date"])
         if rows:
             seat["booth_primary"] = rows
         reported = seat.get("opv_booth_2cp")
-        run = load_run(raw.get("output_root") or "website/data", m["seat_name"], m["prediction_date"])
+        run = load_run(raw.get("output_root") or "docs/data", m["seat_name"], m["prediction_date"])
         if run:
             seat["booth_ridges"] = ridges(run[2], run[3], run[4])
         pairs, curves, flows = booth_2cp_by_pair(run, m["seat_name"], reported) if run and reported else ({}, {}, {})

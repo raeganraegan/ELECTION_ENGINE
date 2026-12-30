@@ -1,7 +1,7 @@
 """helpers.py -- non-math: disk output for enki forecasts.
 
 Writes <out_root>/<Seat>/<date>/ENKI/ with per-seat subdirs so multiple seats
-can coexist under the same root (e.g. website/data/). Nothing here fits or
+can coexist under the same root (e.g. docs/data/). Nothing here fits or
 simulates; it only serializes an already-computed ENKIOutput.
 """
 from __future__ import annotations

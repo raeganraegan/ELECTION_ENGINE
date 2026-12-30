@@ -192,7 +192,7 @@
   // Uncertainty attribution.
   "run_opv": true,
   // Run Step 8 OPV count.
-  "output_root": "website/data",
+  "output_root": "docs/data",
   // Root output dir for written results (per-seat subdirs under it). Null = compute only.
   "print_report": true,
   // Print terminal report at end.
